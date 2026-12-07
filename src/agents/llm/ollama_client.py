@@ -1,0 +1,281 @@
+"""Lightweight Ollama HTTP client built on Python's standard library."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+from collections import deque
+from typing import Any, Iterator
+
+
+DEFAULT_OLLAMA_HOST = "http://localhost:11434"
+DEFAULT_OLLAMA_OPTIONS: dict[str, Any] = {
+    "repeat_penalty": 1.15,
+    "repeat_last_n": 128,
+    "num_predict": 4096,
+}
+
+_TREE_PREFIX_RE = re.compile(r"^[\s│├└─|+`*>-]+")
+_PUNCT_ONLY_RE = re.compile(r"^[\s`*_=\-|+~#.,:;()\[\]{}]+$")
+
+
+class OllamaError(RuntimeError):
+    """Raised when communication with the Ollama server fails."""
+
+
+class OllamaRepetitionError(OllamaError):
+    """Raised when Ollama enters a degenerative token/line repetition loop."""
+
+    def __init__(self, message: str, partial_text: str = "") -> None:
+        super().__init__(message)
+        self.partial_text = partial_text
+
+
+def normalize_host(host: str | None = None) -> str:
+    """Resolve and normalize the Ollama base URL."""
+    raw = (host or os.environ.get("OLLAMA_HOST") or DEFAULT_OLLAMA_HOST).strip()
+    if not raw.startswith(("http://", "https://")):
+        raw = f"http://{raw}"
+    return raw.rstrip("/")
+
+
+def _normalize_line_for_loop_check(line: str) -> str:
+    stripped = _TREE_PREFIX_RE.sub("", line).strip().lower()
+    return re.sub(r"\s+", " ", stripped)
+
+
+class RepetitionGuard:
+    """Detects runaway repetitive lines or inline loops during LLM generation."""
+
+    def __init__(
+        self,
+        max_consecutive_lines: int = 5,
+        window_size: int = 16,
+        max_window_repeats: int = 8,
+        max_chars: int = 32000,
+    ) -> None:
+        self.max_consecutive_lines = max_consecutive_lines
+        self.window_size = window_size
+        self.max_window_repeats = max_window_repeats
+        self.max_chars = max_chars
+        self._buffer = ""
+        self._recent_lines: deque[str] = deque(maxlen=window_size)
+        self._last_line = ""
+        self._consecutive_count = 0
+        self.total_chars = 0
+        self.chunks: list[str] = []
+
+    def feed(self, chunk: str) -> str | None:
+        """Feed a streamed chunk; return a reason string if a loop is detected."""
+        if not chunk:
+            return None
+        self.chunks.append(chunk)
+        self.total_chars += len(chunk)
+        if self.total_chars > self.max_chars:
+            return f"Output exceeded {self.max_chars} characters."
+
+        self._buffer += chunk
+        while "\n" in self._buffer:
+            raw_line, self._buffer = self._buffer.split("\n", 1)
+            reason = self._check_line(raw_line)
+            if reason:
+                return reason
+
+        # Also catch single-line inline repetition loops without newlines.
+        if len(self._buffer) >= 300:
+            tail = self._buffer[-300:]
+            for unit_len in (25, 40, 60):
+                unit = tail[-unit_len:]
+                if unit.strip() and tail.count(unit) >= 5:
+                    return "Detected inline repetitive text loop."
+        return None
+
+    def _check_line(self, raw_line: str) -> str | None:
+        if _PUNCT_ONLY_RE.match(raw_line):
+            return None
+        normalized = _normalize_line_for_loop_check(raw_line)
+        if len(normalized) < 6:
+            return None
+
+        if normalized == self._last_line:
+            self._consecutive_count += 1
+        else:
+            self._last_line = normalized
+            self._consecutive_count = 1
+
+        if self._consecutive_count >= self.max_consecutive_lines:
+            return f"Detected {self._consecutive_count} consecutive repeated lines ('{normalized[:60]}')."
+
+        self._recent_lines.append(normalized)
+        if self._recent_lines.count(normalized) >= self.max_window_repeats:
+            return f"Detected recurring line loop ('{normalized[:60]}')."
+        return None
+
+    def partial_text(self) -> str:
+        return "".join(self.chunks)
+
+
+def truncate_repetition_tail(text: str) -> str:
+    """Trim trailing repetitive lines from a partially generated output."""
+    lines = text.splitlines()
+    if not lines:
+        return text
+    seen_counts: dict[str, int] = {}
+    kept: list[str] = []
+    for line in lines:
+        norm = _normalize_line_for_loop_check(line)
+        if len(norm) >= 6 and not _PUNCT_ONLY_RE.match(line):
+            seen_counts[norm] = seen_counts.get(norm, 0) + 1
+            if seen_counts[norm] >= 4:
+                break
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
+class OllamaClient:
+    """Client for Ollama's local REST API (/api/tags and /api/chat)."""
+
+    def __init__(self, host: str | None = None, timeout: float = 300.0) -> None:
+        self.base_url = normalize_host(host)
+        self.timeout = timeout
+
+    def _open(
+        self,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        url = f"{self.base_url}{path}"
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        request = urllib.request.Request(
+            url,
+            data=data,
+            headers=headers,
+            method="POST" if data is not None else "GET",
+        )
+        try:
+            return urllib.request.urlopen(request, timeout=timeout or self.timeout)
+        except urllib.error.HTTPError as exc:
+            detail = self._extract_error_detail(exc)
+            raise OllamaError(f"Ollama API error ({exc.code}): {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise OllamaError(
+                f"Could not connect to Ollama at {self.base_url}: {exc.reason}. "
+                "Make sure Ollama is running (e.g., `ollama serve`)."
+            ) from exc
+        except TimeoutError as exc:
+            raise OllamaError(
+                f"Request to Ollama at {self.base_url} timed out."
+            ) from exc
+
+    @staticmethod
+    def _extract_error_detail(exc: urllib.error.HTTPError) -> str:
+        try:
+            body = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            return str(exc.reason)
+        if not body:
+            return str(exc.reason)
+        try:
+            parsed = json.loads(body)
+            if isinstance(parsed, dict) and "error" in parsed:
+                return str(parsed["error"])
+        except json.JSONDecodeError:
+            pass
+        return body
+
+    def list_models(self, timeout: float = 5.0) -> list[str]:
+        """Return the names of locally available Ollama models."""
+        with self._open("/api/tags", timeout=timeout) as response:
+            raw = response.read().decode("utf-8")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise OllamaError("Invalid JSON received from Ollama /api/tags.") from exc
+        models = data.get("models", [])
+        return [str(m["name"]) for m in models if isinstance(m, dict) and "name" in m]
+
+    def _build_chat_payload(
+        self,
+        model: str,
+        messages: list[dict[str, str]],
+        stream: bool,
+        options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        merged_options = dict(DEFAULT_OLLAMA_OPTIONS)
+        if options:
+            merged_options.update(options)
+        return {
+            "model": model,
+            "messages": messages,
+            "stream": stream,
+            "options": merged_options,
+        }
+
+    def chat_stream(
+        self,
+        model: str,
+        messages: list[dict[str, str]],
+        options: dict[str, Any] | None = None,
+        detect_repetition: bool = True,
+    ) -> Iterator[str]:
+        """Stream assistant response text chunks from /api/chat with loop protection."""
+        payload = self._build_chat_payload(model, messages, stream=True, options=options)
+        guard = RepetitionGuard() if detect_repetition else None
+        with self._open("/api/chat", payload=payload) as response:
+            for raw_line in response:
+                line = raw_line.decode("utf-8").strip()
+                if not line:
+                    continue
+                try:
+                    chunk = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise OllamaError(
+                        f"Invalid JSON chunk from Ollama /api/chat: {line}"
+                    ) from exc
+                if "error" in chunk:
+                    raise OllamaError(f"Ollama error: {chunk['error']}")
+                message = chunk.get("message")
+                if isinstance(message, dict):
+                    content = message.get("content", "")
+                    if content:
+                        text = str(content)
+                        if guard is not None:
+                            loop_reason = guard.feed(text)
+                            if loop_reason:
+                                raise OllamaRepetitionError(
+                                    loop_reason, partial_text=guard.partial_text()
+                                )
+                        yield text
+                if chunk.get("done"):
+                    break
+
+    def chat(
+        self,
+        model: str,
+        messages: list[dict[str, str]],
+        options: dict[str, Any] | None = None,
+        detect_repetition: bool = True,
+    ) -> str:
+        """Send a non-streaming /api/chat request and return the full reply."""
+        payload = self._build_chat_payload(model, messages, stream=False, options=options)
+        with self._open("/api/chat", payload=payload) as response:
+            raw = response.read().decode("utf-8")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise OllamaError("Invalid JSON received from Ollama /api/chat.") from exc
+        if "error" in data:
+            raise OllamaError(f"Ollama error: {data['error']}")
+        message = data.get("message")
+        content = str(message.get("content", "")) if isinstance(message, dict) else ""
+        if detect_repetition and content:
+            guard = RepetitionGuard()
+            loop_reason = guard.feed(content + "\n")
+            if loop_reason:
+                raise OllamaRepetitionError(loop_reason, partial_text=content)
+        return content
