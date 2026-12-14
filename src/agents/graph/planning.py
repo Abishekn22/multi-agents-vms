@@ -30,6 +30,27 @@ ROLE_DEFAULT_SCOPES: dict[str, list[str]] = {
     "devops": ["scripts/"],
 }
 
+TIERS = ("light", "standard", "heavy")
+_LIGHT_ROLE_RE = re.compile(r"(doc|readme|config|copy|content|static)")
+_HEAVY_ROLE_RE = re.compile(r"(auth|security|payment|algorithm|realtime|sync|migration|integration)")
+
+
+def infer_tier(role: str, raw_tier: Any = None) -> str:
+    """Planner-provided tier, else a role-based guess."""
+    tier = str(raw_tier or "").strip().lower()
+    if tier in TIERS:
+        return tier
+    if tier in {"low", "simple", "easy", "small"}:
+        return "light"
+    if tier in {"high", "complex", "hard", "large"}:
+        return "heavy"
+    if _LIGHT_ROLE_RE.search(role):
+        return "light"
+    if _HEAVY_ROLE_RE.search(role):
+        return "heavy"
+    return "standard"
+
+
 _FENCE_RE = re.compile(r"```(?:json|JSON)?\s*\n?(.*?)```", re.DOTALL)
 
 
@@ -93,9 +114,13 @@ def new_task(
     depends_on: list[str] | None = None,
     deliverables: list[str] | None = None,
     origin: str = "planner",
+    tier: str = "standard",
 ) -> dict[str, Any]:
     return {
         "id": task_id,
+        "tier": tier if tier in TIERS else "standard",
+        "escalation": 0,
+        "model": "",
         "title": title,
         "role": role,
         "scope": scope,
@@ -229,6 +254,7 @@ def validate_plan(
             depends_on=_as_list(raw.get("depends_on") or raw.get("dependencies")),
             deliverables=deliverables,
             origin=origin,
+            tier=infer_tier(role, raw.get("tier") or raw.get("complexity")),
         )
         tasks.append(task)
 
@@ -317,3 +343,27 @@ def dependents_of(tasks: list[dict[str, Any]], task_id: str) -> list[str]:
                 frontier.add(task["id"])
                 changed = True
     return result
+
+
+def critical_path_weights(tasks: list[dict[str, Any]]) -> dict[str, float]:
+    """Longest remaining chain below each task (tier-weighted), for priority scheduling."""
+    cost = {"light": 1.0, "standard": 2.0, "heavy": 3.0}
+    children: dict[str, list[str]] = {t["id"]: [] for t in tasks}
+    for t in tasks:
+        for d in t.get("depends_on", []):
+            if d in children:
+                children[d].append(t["id"])
+    by_id = {t["id"]: t for t in tasks}
+    memo: dict[str, float] = {}
+
+    def weight(tid: str, stack: frozenset[str] = frozenset()) -> float:
+        if tid in memo:
+            return memo[tid]
+        if tid in stack:
+            return 0.0
+        own = cost.get(by_id[tid].get("tier", "standard"), 2.0)
+        best = max((weight(c, stack | {tid}) for c in children[tid]), default=0.0)
+        memo[tid] = own + best
+        return memo[tid]
+
+    return {t["id"]: weight(t["id"]) for t in tasks}

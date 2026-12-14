@@ -22,6 +22,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
+from src.agents.config import ModelEndpoint, ModelRouter, Settings
 from src.agents.graph.control import RunController, RunStopped, TaskCancelled
 from src.agents.graph.incepteo import (
     INCEPTEO_NAME,
@@ -33,6 +34,7 @@ from src.agents.graph.incepteo import (
     strip_forbidden_code_blocks,
 )
 from src.agents.graph.planning import (
+    critical_path_weights,
     dependents_of,
     extract_json_object,
     fallback_plan,
@@ -43,8 +45,10 @@ from src.agents.llm.ollama_client import (
     OllamaClient,
     OllamaError,
     OllamaRepetitionError,
+    supported_kwargs,
     truncate_repetition_tail,
 )
+from src.agents.observability.metrics import MetricsCollector
 from src.agents.observability.tracker import (
     DEFAULT_RUNS_DIR,
     TERMINAL_TASK_STATES,
@@ -55,11 +59,15 @@ from src.agents.observability.tracker import (
     parse_phase,
 )
 from src.agents.prompts.agents import (
-    INTEGRATOR_PROMPT,
+    PLANNER_CONTRACT_FIRST_HINT,
     PLANNER_DELTA_PROMPT,
     PLANNER_PROMPT,
+    PLANNER_SCAFFOLD_HINT,
+    build_integrator_prompt,
     build_specialist_prompt,
 )
+from src.agents.tools.checks import contract_check, format_contract_report, static_check_files
+from src.agents.tools.templates import apply_templates, detect_templates
 from src.agents.tools.workspace import (
     DEFAULT_PROJECTS_ROOT,
     ProjectWorkspace,
@@ -81,6 +89,52 @@ __all__ = [
     "validate_handoff",
     "validate_transition",
 ]
+
+
+_STR = {"type": "string"}
+_STR_LIST = {"type": "array", "items": {"type": "string"}}
+_TASK_ITEM = {
+    "type": "object",
+    "properties": {
+        "id": _STR, "title": _STR, "role": _STR,
+        "tier": {"type": "string", "enum": ["light", "standard", "heavy"]},
+        "scope": _STR_LIST, "depends_on": _STR_LIST, "description": _STR, "deliverables": _STR_LIST,
+    },
+    "required": ["id", "title", "role", "tier", "scope", "depends_on", "description"],
+}
+PLAN_SCHEMA: dict[str, Any] = {
+    "type": "object", "properties": {"tasks": {"type": "array", "items": _TASK_ITEM}}, "required": ["tasks"],
+}
+DELTA_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "new_tasks": {"type": "array", "items": _TASK_ITEM},
+        "reopen": {"type": "array", "items": {"type": "object", "properties": {"id": _STR, "instruction": _STR}, "required": ["id", "instruction"]}},
+    },
+    "required": ["new_tasks", "reopen"],
+}
+
+
+def tool_schema(actions: list[str]) -> dict[str, Any]:
+    """Flat JSON schema for one tool action (well supported by Ollama structured outputs)."""
+    return {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": actions},
+            "files": {"type": "array", "items": {"type": "object", "properties": {"path": _STR, "content": _STR}, "required": ["path", "content"]}},
+            "edits": {"type": "array", "items": {"type": "object", "properties": {"search": _STR, "replace": _STR}, "required": ["search", "replace"]}},
+            "path": _STR, "command": _STR, "message": _STR, "summary": _STR,
+            "done": {"type": "boolean"},
+            "files_created": _STR_LIST, "interfaces": _STR, "notes": _STR,
+            "report": {"type": "object"},
+            "tasks": {"type": "array", "items": {"type": "object"}},
+        },
+        "required": ["action"],
+    }
+
+
+SPECIALIST_ACTIONS = ["write_files", "edit_file", "read_file", "list_files", "run_command", "share", "complete_task"]
+INTEGRATOR_ACTIONS = ["write_files", "edit_file", "read_file", "list_files", "run_command", "delegate", "complete"]
 
 
 class WorkflowViolationError(RuntimeError):
@@ -258,12 +312,13 @@ class MultiAgentOrchestrator:
         input_fn: Callable[[str], str] = input,
         out: TextIO = sys.stdout,
         options: dict[str, Any] | None = None,
-        max_build_steps: int = 18,
-        max_integration_steps: int = 32,
-        max_parallel: int = 4,
-        max_tasks: int = 14,
+        max_build_steps: int | None = None,
+        max_integration_steps: int | None = None,
+        max_parallel: int | None = None,
+        max_tasks: int | None = None,
         controller: RunController | None = None,
         conflict_resolver: Callable[[Path], str] | None = None,
+        settings: Settings | None = None,
     ) -> None:
         self.client = client
         self.model = model
@@ -272,10 +327,16 @@ class MultiAgentOrchestrator:
         self.input_fn = input_fn
         self.out = out
         self.options = options
-        self.max_build_steps = max(4, int(max_build_steps))
-        self.max_integration_steps = max(6, int(max_integration_steps))
-        self.max_parallel = max(1, int(max_parallel))
-        self.max_tasks = max(1, int(max_tasks))
+        # Explicit constructor/CLI values win; otherwise values come live from .env/settings.
+        self._ov_build_steps = max_build_steps
+        self._ov_integration_steps = max_integration_steps
+        self._ov_parallel = max_parallel
+        self._ov_tasks = max_tasks
+        self.settings = settings or Settings()
+        self.router = ModelRouter(self.settings, fallback_model=model)
+        self._clients: dict[str, OllamaClient] = {}
+        self.metrics: MetricsCollector | None = None
+        self._preflight_done_for = -1
         self.controller = controller or RunController()
         self.conflict_resolver = conflict_resolver
         self.incepteo = IncepteoAI(client, model, options=options)
@@ -289,6 +350,127 @@ class MultiAgentOrchestrator:
         self._last_save = 0.0
         self._control_offset = 0
         self._active = threading.Event()
+        self._configure_incepteo()
+
+    # ==================================================================== settings
+    @property
+    def max_build_steps(self) -> int:
+        v = self._ov_build_steps if self._ov_build_steps is not None else self.settings.get_int("AGENT_MAX_STEPS")
+        return max(4, int(v))
+
+    @property
+    def max_integration_steps(self) -> int:
+        v = self._ov_integration_steps if self._ov_integration_steps is not None else self.settings.get_int("INTEGRATOR_MAX_STEPS")
+        return max(6, int(v))
+
+    @property
+    def max_parallel(self) -> int:
+        v = self._ov_parallel if self._ov_parallel is not None else self.settings.get_int("AGENTS_MAX_PARALLEL")
+        return max(1, int(v))
+
+    @property
+    def max_tasks(self) -> int:
+        v = self._ov_tasks if self._ov_tasks is not None else self.settings.get_int("AGENTS_MAX_TASKS")
+        return max(1, int(v))
+
+    def reload_settings(self, announce: bool = True) -> bool:
+        """Hot-reload .env; new values apply to every agent started afterwards."""
+        changed = self.settings.reload_if_changed()
+        if changed:
+            self._configure_incepteo()
+            if announce:
+                self._log("Config", ".env changed -> reloaded (applies to newly started agents)")
+            if self.metrics:
+                self.metrics.record_event("config_reload", "env file reloaded")
+        return changed
+
+    def _client_for(self, host: str | None) -> Any:
+        base = getattr(self.client, "base_url", None)
+        if not host or host == base:
+            return self.client
+        if host not in self._clients:
+            self._clients[host] = OllamaClient(host=host, timeout=getattr(self.client, "timeout", None) or 0)
+        return self._clients[host]
+
+    def _llm_options(self, json_mode: bool) -> dict[str, Any]:
+        opts: dict[str, Any] = {}
+        if json_mode:
+            opts["temperature"] = self.settings.get_float("LLM_TEMPERATURE_TOOLS")
+        num_ctx = self.settings.get("LLM_NUM_CTX")
+        if num_ctx:
+            try:
+                opts["num_ctx"] = int(num_ctx)
+            except ValueError:
+                pass
+        if self.options:
+            opts.update(self.options)
+        return opts
+
+    def _configure_incepteo(self) -> None:
+        ep = self.router.resolve("incepteo")
+        if ep.model:
+            self.incepteo.model = ep.model
+        self.incepteo.client = self._client_for(ep.host)
+        self.incepteo.think = self.settings.think_for("incepteo")
+        self.incepteo.keep_alive = self.settings.keep_alive()
+        self.incepteo.extra_options = {k: v for k, v in self._llm_options(False).items() if k not in (self.options or {})}
+        self.incepteo.on_metrics = lambda model, wall, stats, chars: (
+            self.metrics.record_llm(INCEPTEO_NAME, model, wall, stats, chars) if self.metrics else None
+        )
+
+    def preflight(self, background: bool = True) -> None:
+        """Check configured models exist, warm them up, and warn about CPU spill. Non-blocking."""
+        if self._preflight_done_for == self.settings.reload_count:
+            return
+        self._preflight_done_for = self.settings.reload_count
+        if background:
+            threading.Thread(target=self._preflight, name="preflight", daemon=True).start()
+        else:
+            self._preflight()
+
+    def _preflight(self) -> None:
+        models = self.router.distinct_models()
+        by_host: dict[str | None, list[ModelEndpoint]] = {}
+        for ep in models:
+            by_host.setdefault(ep.host, []).append(ep)
+        for host, eps in by_host.items():
+            client = self._client_for(host)
+            if hasattr(client, "list_models"):
+                try:
+                    available = set(client.list_models())
+                    for ep in eps:
+                        if ep.model and ep.model not in available and f"{ep.model}:latest" not in available:
+                            self._log("Config", f"WARNING model '{ep.model}' not found on {host or 'default server'} -> run: ollama pull {ep.model}")
+                except OllamaError:
+                    pass
+        if self.max_parallel > 1:
+            self._log("Config", f"{self.max_parallel} agents may run in parallel: start Ollama with OLLAMA_NUM_PARALLEL>={self.max_parallel} for real concurrency")
+        if not self.settings.get_bool("LLM_WARMUP"):
+            return
+        order = ["incepteo", "planner", "specialist", "integrator"]
+        warmed: set[str] = set()
+        for agent_type in order:
+            ep = self.router.resolve(agent_type)
+            client = self._client_for(ep.host)
+            if not ep.model or ep.label in warmed or not hasattr(client, "warmup"):
+                continue
+            warmed.add(ep.label)
+            started = time.monotonic()
+            if client.warmup(ep.model, keep_alive=self.settings.keep_alive()):
+                if self.metrics:
+                    self.metrics.record_event("warmup", f"{ep.label} {time.monotonic() - started:.1f}s")
+        for host in {self.router.resolve(t).host for t in order}:
+            client = self._client_for(host)
+            if not hasattr(client, "list_running"):
+                continue
+            try:
+                for m in client.list_running():
+                    size, vram = int(m.get("size", 0) or 0), int(m.get("size_vram", 0) or 0)
+                    if size and vram < size * 0.95:
+                        pct = 100 * (size - vram) // size
+                        self._log("Config", f"WARNING {m.get('name')} is {pct}% on CPU (slow). Lower LLM_NUM_CTX / AGENTS_MAX_PARALLEL or use a smaller model.")
+            except OllamaError:
+                pass
 
     # ==================================================================== output/persist
     def _write_out(self, text: str) -> None:
@@ -383,6 +565,11 @@ class MultiAgentOrchestrator:
         """Drive the workflow continuously until completion, stop or failure."""
         self.context = context
         self.tracker = ExecutionTracker(context, self.store)
+        self.reload_settings(announce=False)
+        if self.settings.get_bool("METRICS") and (self.metrics is None or self.metrics.path != self.store.runs_dir / f"{context.run_id}.metrics.json"):
+            self.metrics = MetricsCollector(self.store.runs_dir / f"{context.run_id}.metrics.json")
+        self._configure_incepteo()
+        self.preflight()
         if self.controller.stopped:
             self.controller.reset()
         self._jump = None
@@ -422,6 +609,9 @@ class MultiAgentOrchestrator:
                         if not self._consume_jump() and finished:
                             self._transition(P.COMPLETED, "integrator", "Delivered")
                             self._write_out(format_delivery_report(context.final_report or {}) + "\n")
+                            if self.metrics:
+                                self.metrics.save()
+                                self._write_out(self.metrics.format_summary() + "\n")
                     else:
                         raise WorkflowViolationError(f"Cannot execute from phase {phase.value}")
                 except _PhaseJump:
@@ -438,6 +628,8 @@ class MultiAgentOrchestrator:
         finally:
             self._running_ids.clear()
             self._checkpoint(force=True)
+            if self.metrics:
+                self.metrics.save()
             self._active.clear()
 
     def _halt(self, label: str, phase: WorkflowPhase, reason: str) -> None:
@@ -476,36 +668,59 @@ class MultiAgentOrchestrator:
         return bool(ctx and any(t["status"] not in TERMINAL_TASK_STATES for t in ctx.tasks))
 
     # ==================================================================== LLM helpers
-    def _json_options(self) -> dict[str, Any]:
-        opts: dict[str, Any] = {"temperature": 0.2}
-        if self.options:
-            opts.update(self.options)
-        return opts
-
     def _llm_json(
-        self, agent_id: str, system_prompt: str, messages: list[dict[str, str]]
+        self,
+        agent_id: str,
+        system_prompt: str,
+        messages: list[dict[str, str]],
+        endpoint: ModelEndpoint | None = None,
+        agent_type: str = "specialist",
+        schema: dict[str, Any] | None = None,
     ) -> str:
         """One JSON-mode LLM turn with stop-awareness, early completion and smart retries."""
+        endpoint = endpoint or self.router.resolve(agent_type)
+        client = self._client_for(endpoint.host)
+        model = endpoint.model or self.model
         full = [{"role": "system", "content": system_prompt}, *messages]
+        fmt: Any = schema if (schema and self.settings.get_bool("LLM_JSON_SCHEMA")) else "json"
         delays = (2.0, 5.0)
         attempt = 0
         while True:
             self.controller.checkpoint(agent_id)
             chunks: list[str] = []
+            stats: dict[str, Any] = {}
             tracker = JsonCompletionTracker()
+            extra = supported_kwargs(
+                client.chat_stream,
+                think=self.settings.think_for(agent_type),
+                keep_alive=self.settings.keep_alive(),
+                stats=stats,
+            )
+            started = time.monotonic()
+            after_complete = 0
             try:
-                for chunk in self.client.chat_stream(
-                    self.model,
+                for chunk in client.chat_stream(
+                    model,
                     full,
-                    options=self._json_options(),
-                    response_format="json",
+                    options=self._llm_options(True),
+                    response_format=fmt,
                     should_stop=lambda: self.controller.should_abort(agent_id),
                     max_output_chars=200000,
+                    **extra,
                 ):
+                    if tracker.complete:
+                        # Object finished: read a few more chunks so Ollama's timing stats
+                        # arrive, but never wait on trailing whitespace.
+                        after_complete += 1
+                        if after_complete > 12:
+                            break
+                        continue
                     chunks.append(chunk)
-                    if tracker.feed(chunk):
-                        break
-                return "".join(chunks)
+                    tracker.feed(chunk)
+                text = "".join(chunks)
+                if self.metrics:
+                    self.metrics.record_llm(agent_id, endpoint.label or model, time.monotonic() - started, stats, len(text))
+                return text
             except OllamaCancelledError:
                 if self.controller.stopped:
                     raise RunStopped("Run stopped by user.")
@@ -559,6 +774,7 @@ class MultiAgentOrchestrator:
         if not ctx.requirements_spec.strip():
             self._set_spec(f"Application Name: Generated_App\n\n## Request\n{ctx.user_prompt}")
         self._ensure_workspace()
+        self._apply_scaffold()
         flag = "YES" if ctx.backend_required else "NO"
         self._log(
             "Orchestrator",
@@ -578,6 +794,23 @@ class MultiAgentOrchestrator:
                 ctx.application_name = extract_application_name(
                     ctx.requirements_spec, fallback="Generated_App"
                 )
+        self._checkpoint(force=True)
+
+    def _apply_scaffold(self) -> None:
+        """Write runnable starter templates instantly (no LLM) when the stack is recognised."""
+        ctx = self.context
+        assert ctx is not None and self.workspace is not None
+        if ctx.scaffold or not self.settings.get_bool("SCAFFOLD_TEMPLATES"):
+            return
+        names = detect_templates(ctx.requirements_spec, bool(ctx.backend_required))
+        if not names:
+            ctx.scaffold = {"templates": [], "files": []}
+            return
+        files = apply_templates(self.workspace, names, ctx.application_name or "App")
+        ctx.scaffold = {"templates": names, "files": files}
+        self._log("Scaffold", f"{', '.join(names)} -> {len(files)} starter file(s) written instantly (no LLM)")
+        if self.metrics:
+            self.metrics.record_event("scaffold", ",".join(names))
         self._checkpoint(force=True)
 
     def _ensure_workspace(self) -> ProjectWorkspace:
@@ -601,7 +834,9 @@ class MultiAgentOrchestrator:
         ctx = self.context
         assert ctx is not None
         self._banner("PLANNER: DYNAMIC TASK DECOMPOSITION")
+        self.reload_settings()
         workspace = self._ensure_workspace()
+        self._apply_scaffold()
         existing_files = workspace.list_files(limit=120)
         user_msg = (
             f"Application: {ctx.application_name}\nBACKEND_REQUIRED: "
@@ -610,11 +845,18 @@ class MultiAgentOrchestrator:
             + f"\nSPECIFICATION:\n{ctx.requirements_spec}"
         )
         messages = [{"role": "user", "content": user_msg}]
+        planner_prompt = PLANNER_PROMPT
+        if self.settings.get_bool("SCHEDULING_CONTRACT_FIRST") and ctx.backend_required:
+            planner_prompt += PLANNER_CONTRACT_FIRST_HINT
+        if ctx.scaffold.get("files"):
+            planner_prompt += PLANNER_SCAFFOLD_HINT.format(
+                templates=", ".join(ctx.scaffold["templates"]), files=ctx.scaffold["files"]
+            )
         tasks: list[dict[str, Any]] = []
         notes: list[str] = []
         for attempt in range(2):
             try:
-                raw = self._llm_json("planner", PLANNER_PROMPT, messages)
+                raw = self._llm_json("planner", planner_prompt, messages, agent_type="planner", schema=PLAN_SCHEMA)
                 parsed = extract_json_object(raw, required_key="tasks")
                 tasks, notes = validate_plan(
                     parsed.get("tasks"),
@@ -656,7 +898,8 @@ class MultiAgentOrchestrator:
             for tid in wave:
                 t = next(x for x in tasks if x["id"] == tid)
                 deps = f" <- {', '.join(t['depends_on'])}" if t["depends_on"] else ""
-                lines.append(f"    {t['id']:<4} [{t['role']}] {t['title']}  scope={t['scope']}{deps}")
+                model = self.router.resolve("specialist", t["role"], t.get("tier", "standard")).label
+                lines.append(f"    {t['id']:<4} [{t['role']}|{t.get('tier', 'standard')}] {t['title']}  scope={t['scope']}{deps}  model={model}")
         for note in notes:
             lines.append(f"  note: {note}")
         self._write_out("\n".join(lines) + "\n")
@@ -674,6 +917,10 @@ class MultiAgentOrchestrator:
                 continue
             if all(status.get(d, "done") in TERMINAL_TASK_STATES for d in task["depends_on"]):
                 ready.append(task)
+        if self.settings.get("SCHEDULING").lower() == "critical_path" and len(ready) > 1:
+            weights = critical_path_weights(ctx.tasks)
+            order = {t["id"]: i for i, t in enumerate(ctx.tasks)}
+            ready.sort(key=lambda t: (-weights.get(t["id"], 0.0), order[t["id"]]))
         return ready
 
     def _run_build(self, only_ids: set[str] | None = None) -> None:
@@ -686,7 +933,7 @@ class MultiAgentOrchestrator:
             for task in ctx.tasks:
                 if task["status"] == "running":
                     task["status"] = "pending"  # resumed from checkpoint
-        pool = ThreadPoolExecutor(max_workers=self.max_parallel, thread_name_prefix="agent")
+        pool = ThreadPoolExecutor(max_workers=max(self.max_parallel, 16), thread_name_prefix="agent")
         running: dict[Future, str] = {}
         try:
             while True:
@@ -780,12 +1027,38 @@ class MultiAgentOrchestrator:
         except Exception as exc:  # noqa: BLE001 - one agent must never break the flow
             self._task_crashed(task, label, exc)
             return
+        status = result.get("status", "done")
+        if status in {"partial", "failed"} and self._maybe_escalate(task, label, result):
+            return
         with self._lock:
-            task["status"] = result.get("status", "done")
+            task["status"] = status
             task["result"] = result
             self.tracker.add_completed_task(f"[{label}] {task['title']} ({task['status']})")
         files = result.get("files_created") or []
         self._log(label, f"{task['status'].upper()} - {len(files)} file(s). {_short(result.get('notes', ''), 160)}")
+
+    def _maybe_escalate(self, task: dict[str, Any], label: str, result: dict[str, Any]) -> bool:
+        """Retry an unfinished task once on the next-stronger model tier."""
+        escalation = int(task.get("escalation", 0))
+        if escalation >= 1:
+            return False
+        current = self.router.resolve("specialist", task["role"], task.get("tier", "standard"), escalation)
+        if not self.router.can_escalate(task.get("tier", "standard"), escalation, current):
+            return False
+        nxt = self.router.resolve("specialist", task["role"], task.get("tier", "standard"), escalation + 1)
+        with self._lock:
+            task["escalation"] = escalation + 1
+            task["status"] = "pending"
+            task["attempts"] = 0
+            task["messages"].append({"role": "user", "content": (
+                f"A stronger model ({nxt.label}) is taking over this task. Previous outcome: "
+                f"{_short(result.get('notes', ''), 400)} Continue from the PROGRESS LEDGER; finish the deliverables."
+            )})
+            task.setdefault("ledger", {})["fix_allowed"] = True
+        self._log(label, f"{result.get('status', '').upper()} -> escalating to {nxt.label}")
+        if self.metrics:
+            self.metrics.record_event("escalation", f"{task['id']} -> {nxt.label}")
+        return True
 
     def _task_crashed(self, task: dict[str, Any], label: str, exc: Exception) -> None:
         assert self.tracker is not None
@@ -817,8 +1090,15 @@ class MultiAgentOrchestrator:
         if not task["messages"]:
             self.controller.mark_broadcast_seen(agent_id)
             task["messages"].append({"role": "user", "content": self._task_brief(task)})
-        self._log(f"{agent_id}:{task['role']}", f"spawned -> {task['title']}")
-        system = build_specialist_prompt(task["role"], agent_id, task["scope"])
+        self.reload_settings()
+        endpoint = self.router.resolve("specialist", task["role"], task.get("tier", "standard"), int(task.get("escalation", 0)))
+        task["model"] = endpoint.label
+        self._log(f"{agent_id}:{task['role']}", f"spawned -> {task['title']}  [model {endpoint.label or self.model}]")
+        system = build_specialist_prompt(
+            task["role"], agent_id, task["scope"],
+            edit_mode=self.settings.get("EDIT_MODE").lower(),
+            single_turn=self.settings.get_bool("AGENT_SINGLE_TURN_COMPLETE"),
+        )
         return self._agent_loop(
             agent_id=agent_id,
             role=task["role"],
@@ -830,6 +1110,9 @@ class MultiAgentOrchestrator:
             max_steps=self.max_build_steps,
             allow_servers=False,
             deliverables=task.get("deliverables", []),
+            endpoint=endpoint,
+            agent_type="specialist",
+            schema=tool_schema(SPECIALIST_ACTIONS),
         )
 
     def _task_brief(self, task: dict[str, Any]) -> str:
@@ -890,7 +1173,46 @@ class MultiAgentOrchestrator:
             return json.dumps({"action": obj["action"], "files": paths, "note": "contents written (omitted)"})
         return _short(content, 1500)
 
+    def _context_budget_chars(self) -> int:
+        try:
+            num_ctx = int(self.settings.get("LLM_NUM_CTX") or 0)
+        except ValueError:
+            num_ctx = 0
+        if not num_ctx:
+            from src.agents.llm.ollama_client import DEFAULT_OLLAMA_OPTIONS
+            num_ctx = int(DEFAULT_OLLAMA_OPTIONS.get("num_ctx", 8192))
+        return int(num_ctx * 3.2 * 0.6)  # ~chars, leaving room for system prompt + output
+
     def _build_window(self, state: dict[str, Any], ledger_text: str, extra: list[str]) -> list[dict[str, str]]:
+        if not self.settings.get_bool("LLM_PREFIX_CACHE_FRIENDLY"):
+            return self._build_sliding_window(state, ledger_text, extra)
+        # Append-only window: earlier messages render identically every turn so Ollama can
+        # reuse its KV cache for the shared prefix; compaction happens only occasionally.
+        messages: list[dict[str, str]] = state["messages"]
+        ledger = state.setdefault("ledger", {})
+        start = max(1, int(ledger.get("win_start", 1)))
+        cap = 6000
+
+        def render(m: dict[str, str]) -> dict[str, str]:
+            return {"role": m["role"], "content": _short(m["content"], cap)}
+
+        body = [render(m) for m in messages[start:]]
+        size = len(messages[0]["content"]) + sum(len(m["content"]) for m in body)
+        if len(body) > 3 * self.WINDOW or size > self._context_budget_chars():
+            start = max(1, len(messages) - self.WINDOW)
+            ledger["win_start"] = start
+            body = [render(m) for m in messages[start:]]
+            if self.metrics:
+                self.metrics.record_event("context_compacted", f"window starts at message {start}")
+        window = [dict(messages[0]), *body]
+        suffix = "\n\n".join(x for x in [*extra, ledger_text] if x)
+        if window[-1]["role"] == "user":
+            window[-1] = {"role": "user", "content": f"{window[-1]['content']}\n\n{suffix}"}
+        else:
+            window.append({"role": "user", "content": suffix})
+        return window
+
+    def _build_sliding_window(self, state: dict[str, Any], ledger_text: str, extra: list[str]) -> list[dict[str, str]]:
         messages: list[dict[str, str]] = state["messages"]
         head, rest = messages[0], messages[1:]
         tail = rest[-self.WINDOW:]
@@ -921,6 +1243,9 @@ class MultiAgentOrchestrator:
         deliverables: list[str] | None = None,
         on_delegate: Callable[[dict[str, Any]], str] | None = None,
         main_thread: bool = False,
+        endpoint: ModelEndpoint | None = None,
+        agent_type: str = "specialist",
+        schema: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Loop-proof JSON tool loop shared by every specialist and the Integrator."""
         ctx = self.context
@@ -970,7 +1295,7 @@ class MultiAgentOrchestrator:
                 extra.append("You are not making progress. Do something new, or emit your completion action NOW.")
 
             window = self._build_window(state, self._render_ledger(ledger, step, max_steps), extra)
-            raw = self._llm_json(agent_id, system_prompt, window)
+            raw = self._llm_json(agent_id, system_prompt, window, endpoint=endpoint, agent_type=agent_type, schema=schema)
             with self._lock:
                 ledger["step"] = int(ledger.get("step", 0)) + 1
 
@@ -1004,25 +1329,71 @@ class MultiAgentOrchestrator:
                     ledger["rejected_completion"] = True
                     feedback = "You have not written any of your deliverables yet. Write them now, then complete."
                 else:
-                    self._log(label, f"#{step} {action}")
-                    return self._make_result(action_obj, ledger)
+                    gate = self._auto_check_gate(label, ledger)
+                    if gate is None:
+                        self._log(label, f"#{step} {action}")
+                        return self._make_result(action_obj, ledger)
+                    feedback = gate
             else:
                 feedback, progressed = self._execute_action(
                     action_obj, action, agent_id, label, step, ledger, allowed_prefixes,
                     allow_servers, rewrite_limit, on_delegate,
                 )
                 ledger["idle"] = 0 if progressed else ledger["idle"] + 1
+                if (
+                    action_obj.get("done") is True
+                    and not allow_servers
+                    and action in {"write_files", "write_file", "edit_file"}
+                    and self.settings.get_bool("AGENT_SINGLE_TURN_COMPLETE")
+                    and '"rejected' not in feedback
+                    and '"ok": false' not in feedback
+                ):
+                    gate = self._auto_check_gate(label, ledger)
+                    if gate is None:
+                        self._log(label, f"#{step} done (single-turn completion)")
+                        return self._make_result(action_obj, ledger)
+                    feedback = f"{feedback}\n{gate}"
             with self._lock:
                 state["messages"].append({"role": "user", "content": feedback})
             self._checkpoint()
 
+    def _auto_check_gate(self, label: str, ledger: dict[str, Any]) -> str | None:
+        """Syntax-check this agent's files before it may finish. Returns feedback or None."""
+        if not self.settings.get_bool("AUTO_CHECKS") or self.workspace is None:
+            return None
+        files = list(ledger.get("files", {}))
+        if not files:
+            return None
+        started = time.monotonic()
+        failures = static_check_files(self.workspace.project_root, files)
+        if self.metrics:
+            self.metrics.record_command(label, "auto-check", time.monotonic() - started, 1 if failures else 0)
+        if not failures:
+            ledger.pop("check_failures", None)
+            return None
+        rounds = int(ledger.get("autocheck_rounds", 0))
+        if rounds >= self.settings.get_int("AUTO_CHECK_ROUNDS"):
+            ledger["check_failures"] = failures
+            return None  # bounded: hand over with the failures noted for the Integrator
+        ledger["autocheck_rounds"] = rounds + 1
+        ledger["fix_allowed"] = True
+        self._log(label, f"auto-check found {len(failures)} problem(s); sending back for a fix")
+        details = "; ".join(f"{f['path']}: {_short(f['error'], 300)}" for f in failures[:6])
+        return json.dumps({"ok": False, "auto_check_failed": details,
+                           "instruction": "Fix these with edit_file (or write_files), then finish again."})
+
     def _make_result(self, action_obj: dict[str, Any], ledger: dict[str, Any]) -> dict[str, Any]:
         files = action_obj.get("files_created") or list(ledger.get("files", {}))
+        notes = action_obj.get("notes", action_obj.get("summary", "")) or ""
+        if ledger.get("check_failures"):
+            notes = f"{notes} Unresolved syntax-check failures: " + "; ".join(
+                f"{f['path']}: {_short(f['error'], 150)}" for f in ledger["check_failures"][:4]
+            )
         return {
             "status": "done",
             "files_created": files if isinstance(files, list) else [str(files)],
             "interfaces": action_obj.get("interfaces", ""),
-            "notes": action_obj.get("notes", action_obj.get("summary", "")),
+            "notes": notes.strip(),
             "report": action_obj.get("report"),
             "steps": ledger.get("step", 0),
         }
@@ -1097,6 +1468,9 @@ class MultiAgentOrchestrator:
                 self._log(label, f"#{step} write_files -> {', '.join(written) or 'no changes'}")
                 return json.dumps({"ok": changed_any, "results": results}), changed_any
 
+            if action == "edit_file":
+                return self._edit_file_action(action_obj, agent_id, label, step, ledger, allowed_prefixes, rewrite_limit)
+
             if action == "read_file":
                 rel_path = str(action_obj.get("path", ""))
                 last = ledger["reads"].get(rel_path)
@@ -1137,6 +1511,60 @@ class MultiAgentOrchestrator:
             self._log(label, f"#{step} {action} error -> {_short(exc, 160)}")
             return json.dumps({"ok": False, "error": str(exc)}), False
 
+    def _edit_file_action(
+        self,
+        action_obj: dict[str, Any],
+        agent_id: str,
+        label: str,
+        step: int,
+        ledger: dict[str, Any],
+        allowed_prefixes: list[str] | None,
+        rewrite_limit: int,
+    ) -> tuple[str, bool]:
+        """Atomic search/replace edits: far fewer output tokens than rewriting a file."""
+        workspace = self.workspace
+        assert workspace is not None and self.tracker is not None
+        path = str(action_obj.get("path", ""))
+        edits = action_obj.get("edits")
+        if not path or not isinstance(edits, list) or not edits:
+            return json.dumps({"ok": False, "error": "edit_file needs 'path' and a non-empty 'edits' list of {search, replace}"}), False
+        target = workspace.resolve_safe_path(path, allowed_prefixes=allowed_prefixes)
+        rel = target.relative_to(workspace.project_root).as_posix()
+        if not target.is_file():
+            return json.dumps({"ok": False, "error": f"{rel} does not exist; create it with write_files"}), False
+        count = ledger["files"].get(rel, 0)
+        if count >= rewrite_limit + 1 and not ledger["fix_allowed"]:
+            return json.dumps({"ok": False, "error": f"{rel} was already changed {count}x and no check has failed since. Move on or complete."}), False
+        text = target.read_text(encoding="utf-8", errors="replace")
+        errors: list[str] = []
+        for idx, edit in enumerate(edits, 1):
+            if not isinstance(edit, dict):
+                errors.append(f"edit {idx}: must be an object")
+                continue
+            search = str(edit.get("search", edit.get("old", "")))
+            replace = str(edit.get("replace", edit.get("new", "")))
+            if not search:
+                errors.append(f"edit {idx}: empty search text")
+                continue
+            hits = text.count(search)
+            if hits == 0:
+                errors.append(f"edit {idx}: search text not found (read_file to see the current content)")
+            elif hits > 1 and not edit.get("all"):
+                errors.append(f"edit {idx}: search text matches {hits} places; include more surrounding lines")
+            else:
+                text = text.replace(search, replace) if edit.get("all") else text.replace(search, replace, 1)
+        if errors:
+            self._log(label, f"#{step} edit_file {rel} -> rejected ({len(errors)} problem(s))")
+            return json.dumps({"ok": False, "path": rel, "errors": errors}), False
+        _, changed = workspace.write_file_ex(rel, text, allowed_prefixes=allowed_prefixes, owner=agent_id)
+        if changed:
+            with self._lock:
+                ledger["files"][rel] = count + 1
+            ledger["fix_allowed"] = False
+            self.tracker.add_completed_task(f"[{label}] {_short(action_obj.get('summary') or 'edit ' + rel, 120)}")
+        self._log(label, f"#{step} edit_file -> {rel} ({len(edits)} edit(s))")
+        return json.dumps({"ok": True, "path": rel, "applied": len(edits), "changed": changed}), changed
+
     def _run_command_action(
         self,
         action_obj: dict[str, Any],
@@ -1162,8 +1590,11 @@ class MultiAgentOrchestrator:
             return json.dumps({"ok": False, "note": f"You already ran this exact command and no files changed since (exit {seen['exit']}). Do not repeat it: change the code, try a different check, or finish."}), False
         self._log(label, f"#{step} run_command -> {_short(command, 140)}")
         long_running = bool(re.search(r"(?i)\b(install|ci|build|test|pytest|compile)\b", command))
+        started = time.monotonic()
         result = workspace.run_command(command, timeout=600.0 if long_running else 180.0)
         exit_code = int(result.get("exit_code", -1))
+        if self.metrics:
+            self.metrics.record_command(label, command, time.monotonic() - started, exit_code)
         with self._lock:
             ledger["cmd_seen"][command] = {"exit": exit_code, "writes": total_writes}
             ledger["commands"].append({"cmd": command, "exit": exit_code, "step": step})
@@ -1189,26 +1620,31 @@ class MultiAgentOrchestrator:
         assert ctx is not None
         workspace = self._ensure_workspace()
         self._banner("INTEGRATOR: ASSEMBLY, QA & LIVE DELIVERY")
+        self.reload_settings()
+        contract_note = self._contract_report()
         state = {"messages": ctx.integrator_messages, "ledger": ctx.integrator_ledger}
         fresh = [t for t in ctx.tasks if not t.get("integrated")]
         if not ctx.integrator_messages:
-            ctx.integrator_messages.append({"role": "user", "content": self._integrator_brief(workspace)})
+            ctx.integrator_messages.append({"role": "user", "content": self._integrator_brief(workspace) + contract_note})
         elif fresh:
             ctx.integrator_messages.append(
                 {
                     "role": "user",
                     "content": "The team completed additional work since your last pass:\n"
                     + self._task_report_lines(fresh)
-                    + "\nRe-audit the affected integration points, re-run checks, relaunch if needed, then emit complete.",
+                    + "\nRe-audit the affected integration points, re-run checks, relaunch if needed, then emit complete."
+                    + contract_note,
                 }
             )
         ctx.integrator_ledger = state["ledger"]
+        endpoint = self.router.resolve("integrator")
+        self._log("Integrator", f"model {endpoint.label or self.model}")
         try:
             result = self._agent_loop(
                 agent_id="integrator",
                 role="integrator",
                 label="Integrator",
-                system_prompt=INTEGRATOR_PROMPT,
+                system_prompt=build_integrator_prompt(self.settings.get("EDIT_MODE").lower()),
                 state=state,
                 allowed_prefixes=None,
                 terminal_actions={"complete"},
@@ -1216,6 +1652,9 @@ class MultiAgentOrchestrator:
                 allow_servers=True,
                 on_delegate=self._delegate,
                 main_thread=True,
+                endpoint=endpoint,
+                agent_type="integrator",
+                schema=tool_schema(INTEGRATOR_ACTIONS),
             )
         except _PhaseJump:
             return False
@@ -1227,13 +1666,35 @@ class MultiAgentOrchestrator:
             }
         report.setdefault("application_name", ctx.application_name)
         report.setdefault("project_location", str(workspace.project_root))
-        report["agents"] = [f"{t['id']} [{t['role']}] {t['title']}: {t['status']}" for t in ctx.tasks]
+        report["agents"] = [
+            f"{t['id']} [{t['role']}|{t.get('tier', 'standard')}] {t['title']}: {t['status']}"
+            + (f" (model {t['model']})" if t.get("model") else "")
+            for t in ctx.tasks
+        ]
+        if self.settings.get_bool("CONTRACT_CHECK") and ctx.backend_required:
+            final_contract = contract_check(workspace.project_root, ctx.requirements_spec)
+            report["contract_check"] = format_contract_report(final_contract)
         with self._lock:
             ctx.final_report = report
             for task in ctx.tasks:
                 task["integrated"] = True
         self._checkpoint(force=True)
         return True
+
+    def _contract_report(self) -> str:
+        ctx = self.context
+        if (
+            ctx is None or self.workspace is None or not ctx.backend_required
+            or not self.settings.get_bool("CONTRACT_CHECK")
+        ):
+            return ""
+        started = time.monotonic()
+        report = contract_check(self.workspace.project_root, ctx.requirements_spec)
+        if self.metrics:
+            self.metrics.record_command("orchestrator", "contract-check", time.monotonic() - started, 0 if report["ok"] else 1)
+        text = format_contract_report(report)
+        self._log("ContractCheck", text.splitlines()[0])
+        return f"\n\nAUTOMATIC CONTRACT CHECK:\n{text}"
 
     def _task_report_lines(self, tasks: list[dict[str, Any]]) -> str:
         lines = []
@@ -1385,7 +1846,7 @@ class MultiAgentOrchestrator:
         new_tasks: list[dict[str, Any]] = []
         reopened: list[str] = []
         try:
-            raw = self._llm_json("planner", PLANNER_DELTA_PROMPT, [{"role": "user", "content": msg}])
+            raw = self._llm_json("planner", PLANNER_DELTA_PROMPT, [{"role": "user", "content": msg}], agent_type="planner", schema=DELTA_SCHEMA)
             parsed = extract_json_object(raw)
             new_tasks, _ = validate_plan(
                 parsed.get("new_tasks", []), bool(ctx.backend_required), ctx.application_name,
@@ -1567,8 +2028,9 @@ class MultiAgentOrchestrator:
         for t in ctx.tasks:
             ledger = t.get("ledger") or {}
             lines.append(
-                f"  {t['id']:<4} {t['status']:<9} [{t['role']}] {_short(t['title'], 60)}"
+                f"  {t['id']:<4} {t['status']:<9} [{t['role']}|{t.get('tier', 'standard')}] {_short(t['title'], 60)}"
                 f"  files={len(ledger.get('files', {}))} steps={ledger.get('step', 0)}"
+                + (f" model={t['model']}" if t.get("model") else "")
             )
         if ctx.phase == P.INTEGRATION:
             lines.append(f"  Integrator steps={ctx.integrator_ledger.get('step', 0)}")

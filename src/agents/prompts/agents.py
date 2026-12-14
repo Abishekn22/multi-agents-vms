@@ -93,11 +93,26 @@ tests and launches everything.
 - `description` must be self-contained: what to build, which contract parts to follow,
   acceptance criteria. `deliverables` lists the main files.
 - Do NOT create a final integration/QA/launch task; the Integrator does that.
+- `tier` sets the model strength: "light" (docs, config, simple static UI), "standard"
+  (typical feature work), "heavy" (complex logic, auth, data modelling, tricky integration).
 
 ### Output
 Respond with ONLY this JSON object:
-{"tasks": [{"id": "T1", "title": "...", "role": "...", "scope": ["..."], "depends_on": [],
-  "description": "...", "deliverables": ["..."]}]}
+{"tasks": [{"id": "T1", "title": "...", "role": "...", "tier": "standard", "scope": ["..."],
+  "depends_on": [], "description": "...", "deliverables": ["..."]}]}
+"""
+
+PLANNER_CONTRACT_FIRST_HINT = """
+### Contract-first parallelism
+The API & Data Contract in the specification is authoritative, so work that only needs the
+contract (frontend API client and pages, API tests written against the contract, docs) must
+NOT depend on the backend implementation tasks - they run in parallel with it.
+"""
+
+PLANNER_SCAFFOLD_HINT = """
+### Existing scaffold
+These starter files already exist and are runnable ({templates}): {files}.
+Do NOT plan scaffold/setup tasks for them; plan feature work that extends them.
 """
 
 PLANNER_DELTA_PROMPT = """You are the Delivery Planner. Requirements changed while the team is working.
@@ -105,7 +120,7 @@ Given the updated specification, the change, and the CURRENT task list with stat
 the additional work needed. Do not repeat finished work.
 
 Respond with ONLY this JSON object:
-{"new_tasks": [{"id": "U1", "title": "...", "role": "...", "scope": ["..."],
+{"new_tasks": [{"id": "U1", "title": "...", "role": "...", "tier": "standard", "scope": ["..."],
   "depends_on": ["<existing or new ids>"], "description": "...", "deliverables": ["..."]}],
  "reopen": [{"id": "<existing task id>", "instruction": "<what to change>"}]}
 Use "reopen" when an existing task's own files must change; use "new_tasks" for new work.
@@ -134,15 +149,25 @@ launches the result after you. Build your task completely and to production qual
   immediately. Do not polish endlessly.
 
 ### Respond with ONLY one JSON object per turn, one of:
-{{"action": "write_files", "files": [{{"path": "...", "content": "<full file content>"}}], "summary": "..."}}
+{{"action": "write_files", "files": [{{"path": "...", "content": "<full file content>"}}], "summary": "..."}}{edit_action}
 {{"action": "read_file", "path": "..."}}
 {{"action": "list_files"}}
 {{"action": "run_command", "command": "...", "summary": "..."}}
 {{"action": "share", "message": "<interface detail teammates need, e.g. exported names, routes, env vars>"}}
 {{"action": "complete_task", "files_created": ["..."], "interfaces": "<what dependents must know>", "notes": "<issues or follow-ups for the Integrator>"}}
-
+{single_turn}
 {standards}
 """
+
+EDIT_ACTION_LINE = (
+    '\n{"action": "edit_file", "path": "...", "edits": [{"search": "<exact existing text>", '
+    '"replace": "<new text>"}], "summary": "..."}   <- PREFER this for changes to existing files'
+)
+SINGLE_TURN_NOTE = (
+    "\nFASTEST PATH: when a write_files/edit_file call completes your task, add "
+    '"done": true plus "files_created", "interfaces" and "notes" to that same object - '
+    "this finishes the task in one turn (automatic syntax checks run first).\n"
+)
 
 # ---------------------------------------------------------------------------
 # Integrator - QA, integration, delegation and live delivery
@@ -188,15 +213,35 @@ launch it live, and hand it over.
 """
 
 
-def build_specialist_prompt(role: str, agent_id: str, scope: list[str]) -> str:
+def build_specialist_prompt(
+    role: str,
+    agent_id: str,
+    scope: list[str],
+    edit_mode: str = "patch",
+    single_turn: bool = True,
+) -> str:
     """Render the specialist system prompt for a dynamically spawned agent."""
     scope_text = ", ".join(f"`{s}`" for s in scope) if scope else "`the whole project`"
     return SPECIALIST_PROMPT_TEMPLATE.format(
         role=role or "software",
         agent_id=agent_id,
         scope=scope_text,
+        edit_action=EDIT_ACTION_LINE if edit_mode == "patch" else "",
+        single_turn=SINGLE_TURN_NOTE if single_turn else "",
         standards=GLOBAL_ENGINEERING_STANDARDS,
     )
+
+
+def build_integrator_prompt(edit_mode: str = "patch") -> str:
+    """Integrator prompt, optionally advertising search/replace edits."""
+    if edit_mode != "patch":
+        return INTEGRATOR_PROMPT
+    marker = '{"action": "run_command", "command": "...", "summary": "..."}\n{"action": "delegate"'
+    addition = (
+        '{"action": "edit_file", "path": "...", "edits": [{"search": "<exact existing text>", '
+        '"replace": "<new text>"}]}   <- PREFER for fixes (much faster than rewriting files)\n'
+    )
+    return INTEGRATOR_PROMPT.replace(marker, addition + marker, 1)
 
 
 # Backwards-compatible aliases for the previous fixed pipeline names.

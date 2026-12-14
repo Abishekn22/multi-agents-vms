@@ -86,6 +86,7 @@ class ProjectContext:
     tasks: list[dict[str, Any]] = field(default_factory=list)
     plan_version: int = 0
     blackboard: list[dict[str, Any]] = field(default_factory=list)
+    scaffold: dict[str, Any] = field(default_factory=dict)
     # Integrator (QA, integration and live delivery)
     integrator_messages: list[dict[str, str]] = field(default_factory=list)
     integrator_ledger: dict[str, Any] = field(default_factory=dict)

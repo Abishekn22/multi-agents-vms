@@ -8,6 +8,7 @@ import subprocess
 import sys
 from typing import Any, Callable, TextIO
 
+from src.agents.config import DEFAULT_ENV_FILE, ModelRouter, Settings
 from src.agents.graph.console import (
     LIVE_HELP,
     ConsoleDispatcher,
@@ -455,15 +456,17 @@ def build_parser() -> argparse.ArgumentParser:
         help=("Steer a live run from another terminal, e.g. "
               "--control <run_id> /pause   or   --control <run_id> /assign T3 use dark mode"),
     )
-    parser.add_argument("--max-steps", type=int, default=18,
-                        help="Step budget per specialist agent (default: 18).")
-    parser.add_argument("--max-integration-steps", type=int, default=32,
-                        help="Step budget for the Integrator (default: 32).")
-    parser.add_argument("--max-parallel", type=int, default=int(os.environ.get("AGENTS_MAX_PARALLEL", "4")),
-                        help="Maximum agents running at the same time (default: 4). "
+    parser.add_argument("--env-file", default=str(DEFAULT_ENV_FILE),
+                        help="Settings file (default: .env). Edits are picked up live by new agents.")
+    parser.add_argument("--max-steps", type=int, default=None,
+                        help="Step budget per specialist agent (default: AGENT_MAX_STEPS or 18).")
+    parser.add_argument("--max-integration-steps", type=int, default=None,
+                        help="Step budget for the Integrator (default: INTEGRATOR_MAX_STEPS or 32).")
+    parser.add_argument("--max-parallel", type=int, default=None,
+                        help="Maximum agents running at the same time (default: AGENTS_MAX_PARALLEL or 4). "
                              "Set OLLAMA_NUM_PARALLEL on the Ollama server to match.")
-    parser.add_argument("--max-tasks", type=int, default=14,
-                        help="Upper bound on planned tasks/agents (default: 14).")
+    parser.add_argument("--max-tasks", type=int, default=None,
+                        help="Upper bound on planned tasks/agents (default: AGENTS_MAX_TASKS or 14).")
     parser.add_argument("--no-console", action="store_true",
                         help="Do not read live commands from stdin during a run.")
     parser.add_argument("-n", "--prompt-name", default=DEFAULT_PROMPT_NAME,
@@ -536,8 +539,19 @@ def main(argv: list[str] | None = None) -> int:
                 print(name)
         return 0
 
+    settings = Settings(env_file=args.env_file)
+    if args.model:
+        settings.set_override("MODEL_DEFAULT", args.model)
+    probe = ModelRouter(settings, fallback_model="")
+    needed = ["incepteo", "planner", "specialist", "integrator"] if args.mode == "team" and args.prompt is None else []
+    configured_default = probe.default().model
     try:
-        model = args.model or select_model_interactively(client)
+        if configured_default:
+            model = configured_default
+        elif needed and all(probe.resolve(t).model for t in needed):
+            model = probe.resolve("specialist").model
+        else:
+            model = select_model_interactively(client)
     except (EOFError, KeyboardInterrupt):
         print("\nCancelled.")
         return 1
@@ -556,7 +570,10 @@ def main(argv: list[str] | None = None) -> int:
             max_integration_steps=args.max_integration_steps,
             max_parallel=args.max_parallel,
             max_tasks=args.max_tasks,
+            settings=settings,
         )
+        print(orchestrator.router.describe())
+        orchestrator.preflight()  # verify + warm models in the background while you chat
         use_console = not args.no_console
         reader = LineReader().start() if use_console else None
         try:

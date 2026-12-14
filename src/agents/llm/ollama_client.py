@@ -22,7 +22,7 @@ def _resolve_num_ctx() -> int:
     specifications, which makes agents "forget" earlier work and re-do it in loops.
     Override with OLLAMA_NUM_CTX if your GPU/RAM needs a smaller value.
     """
-    raw = os.environ.get("OLLAMA_NUM_CTX", "").strip()
+    raw = (os.environ.get("LLM_NUM_CTX") or os.environ.get("OLLAMA_NUM_CTX") or "").strip()
     try:
         return max(2048, int(raw)) if raw else 8192
     except ValueError:
@@ -56,6 +56,19 @@ class OllamaRepetitionError(OllamaError):
     def __init__(self, message: str, partial_text: str = "") -> None:
         super().__init__(message)
         self.partial_text = partial_text
+
+
+def supported_kwargs(func: Callable[..., Any], **kwargs: Any) -> dict[str, Any]:
+    """Keep only keyword arguments that ``func`` accepts (custom/fake clients stay compatible)."""
+    import inspect
+
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return {k: v for k, v in kwargs.items() if v is not None}
+    return {k: v for k, v in kwargs.items() if k in params and v is not None}
 
 
 def normalize_host(host: str | None = None) -> str:
@@ -188,6 +201,8 @@ class OllamaClient:
     ) -> None:
         self.base_url = normalize_host(host)
         self.timeout = resolve_timeout(timeout)
+        self._no_think: set[str] = set()
+        self._no_schema: set[str] = set()
 
     def _timeout_message(self, timeout: float | None) -> str:
         suffix = f" after {timeout:g}s" if timeout is not None else ""
@@ -268,6 +283,8 @@ class OllamaClient:
         stream: bool,
         options: dict[str, Any] | None = None,
         response_format: str | dict[str, Any] | None = None,
+        think: bool | None = None,
+        keep_alive: Any = None,
     ) -> dict[str, Any]:
         merged_options = dict(DEFAULT_OLLAMA_OPTIONS)
         if options:
@@ -279,9 +296,59 @@ class OllamaClient:
             "options": merged_options,
         }
         if response_format:
-            # Ollama constrained decoding: guarantees syntactically valid JSON output.
+            # Constrained decoding: "json" or a full JSON schema (Ollama >= 0.5).
+            if isinstance(response_format, dict) and model in self._no_schema:
+                response_format = "json"
             payload["format"] = response_format
+        if think is not None and model not in self._no_think:
+            payload["think"] = think  # qwen3/deepseek-r1 etc: False skips hidden reasoning
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive  # e.g. -1 keeps the model loaded
         return payload
+
+    def _downgrade_for(self, model: str, exc: "OllamaError", payload: dict[str, Any]) -> bool:
+        """Remember unsupported features (think / JSON schema) and report if a retry helps."""
+        msg = str(exc).lower()
+        if "think" in payload and "think" in msg:
+            self._no_think.add(model)
+            return True
+        if isinstance(payload.get("format"), dict) and ("format" in msg or "schema" in msg):
+            self._no_schema.add(model)
+            return True
+        return False
+
+    @staticmethod
+    def _collect_stats(chunk: dict[str, Any], stats: dict[str, Any] | None) -> None:
+        if stats is None:
+            return
+        for key in (
+            "total_duration", "load_duration", "prompt_eval_count", "prompt_eval_duration",
+            "eval_count", "eval_duration",
+        ):
+            if key in chunk:
+                stats[key] = chunk[key]
+
+    def warmup(self, model: str, keep_alive: Any = -1, timeout: float = 600.0) -> bool:
+        """Load a model into memory ahead of use (empty chat request)."""
+        payload: dict[str, Any] = {"model": model, "messages": [], "stream": False}
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
+        try:
+            with self._open("/api/chat", payload=payload, timeout=timeout) as response:
+                response.read()
+            return True
+        except OllamaError:
+            return False
+
+    def list_running(self, timeout: float = 5.0) -> list[dict[str, Any]]:
+        """Models currently loaded by the server (/api/ps), incl. size and size_vram."""
+        with self._open("/api/ps", timeout=timeout) as response:
+            raw = response.read().decode("utf-8")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise OllamaError("Invalid JSON received from Ollama /api/ps.") from exc
+        return [m for m in data.get("models", []) if isinstance(m, dict)]
 
     def chat_stream(
         self,
@@ -292,6 +359,9 @@ class OllamaClient:
         response_format: str | dict[str, Any] | None = None,
         should_stop: Callable[[], bool] | None = None,
         max_output_chars: int = 32000,
+        think: bool | None = None,
+        keep_alive: Any = None,
+        stats: dict[str, Any] | None = None,
     ) -> Iterator[str]:
         """Stream assistant response text chunks from /api/chat with loop protection.
 
@@ -299,15 +369,26 @@ class OllamaClient:
         effect mid-generation instead of waiting for the model to finish.
         """
         payload = self._build_chat_payload(
-            model, messages, stream=True, options=options, response_format=response_format
+            model, messages, stream=True, options=options, response_format=response_format,
+            think=think, keep_alive=keep_alive,
         )
+        try:
+            response_cm = self._open("/api/chat", payload=payload)
+        except OllamaError as exc:
+            if not self._downgrade_for(model, exc, payload):
+                raise
+            payload = self._build_chat_payload(
+                model, messages, stream=True, options=options, response_format=response_format,
+                think=think, keep_alive=keep_alive,
+            )
+            response_cm = self._open("/api/chat", payload=payload)
         guard = (
             RepetitionGuard(max_chars=max_output_chars, inline_check=not response_format)
             if detect_repetition
             else None
         )
         try:
-            with self._open("/api/chat", payload=payload) as response:
+            with response_cm as response:
                 for raw_line in response:
                     if should_stop is not None and should_stop():
                         raise OllamaCancelledError(
@@ -337,6 +418,7 @@ class OllamaClient:
                                     )
                             yield text
                     if chunk.get("done"):
+                        self._collect_stats(chunk, stats)
                         break
         except TimeoutError as exc:
             raise OllamaError(self._timeout_message(self.timeout)) from exc
@@ -354,13 +436,26 @@ class OllamaClient:
         options: dict[str, Any] | None = None,
         detect_repetition: bool = True,
         response_format: str | dict[str, Any] | None = None,
+        think: bool | None = None,
+        keep_alive: Any = None,
     ) -> str:
         """Send a non-streaming /api/chat request and return the full reply."""
         payload = self._build_chat_payload(
-            model, messages, stream=False, options=options, response_format=response_format
+            model, messages, stream=False, options=options, response_format=response_format,
+            think=think, keep_alive=keep_alive,
         )
         try:
-            with self._open("/api/chat", payload=payload) as response:
+            try:
+                response_cm = self._open("/api/chat", payload=payload)
+            except OllamaError as exc:
+                if not self._downgrade_for(model, exc, payload):
+                    raise
+                payload = self._build_chat_payload(
+                    model, messages, stream=False, options=options,
+                    response_format=response_format, think=think, keep_alive=keep_alive,
+                )
+                response_cm = self._open("/api/chat", payload=payload)
+            with response_cm as response:
                 raw = response.read().decode("utf-8")
         except TimeoutError as exc:
             raise OllamaError(self._timeout_message(self.timeout)) from exc

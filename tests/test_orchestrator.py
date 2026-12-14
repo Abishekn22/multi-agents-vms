@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from typing import Any, Callable
 
+from src.agents.config import Settings
 from src.agents.graph.console import ControlConsole
 from src.agents.graph.control import ControlEvent, RunController, RunStopped, TaskCancelled
 from src.agents.graph.incepteo import (
@@ -86,6 +87,8 @@ class ScriptedClient:
         self.max_active = 0
         self._lock = threading.Lock()
         self.hooks: dict[str, Callable[[], None]] = {}
+        self.models: list[tuple[str, str]] = []
+        self.kwargs: list[tuple[str, dict[str, Any]]] = []
 
     @staticmethod
     def agent_of(messages: list[dict[str, str]]) -> str:
@@ -120,10 +123,12 @@ class ScriptedClient:
         return item() if callable(item) else item
 
     def chat_stream(self, model, messages, options=None, detect_repetition=True,
-                    response_format=None, should_stop=None, max_output_chars=32000):
+                    response_format=None, should_stop=None, max_output_chars=32000, **kwargs):
         agent = self.agent_of(messages)
         with self._lock:
             self.calls.append((agent, messages))
+            self.models.append((agent, model))
+            self.kwargs.append((agent, dict(kwargs, response_format=response_format, options=options)))
             self.active += 1
             self.max_active = max(self.max_active, self.active)
         try:
@@ -170,6 +175,7 @@ class Harness:
             input_fn=no_input,
             out=self.out,
             controller=self.controller,
+            settings=kwargs.pop("settings", None) or Settings(env_file=None, environ={}),
             **kwargs,
         )
 
@@ -379,7 +385,8 @@ class TestHumanControl(unittest.TestCase):
             self.assertIn("--resume", h.out.getvalue())
 
             h2 = MultiAgentOrchestrator(client=client, model="fake-model", runs_dir=h.orch.store.runs_dir,
-                                        projects_root=h.orch.projects_root, input_fn=no_input, out=io.StringIO())
+                                        projects_root=h.orch.projects_root, input_fn=no_input, out=io.StringIO(),
+                                        settings=Settings(env_file=None, environ={}))
             resumed = h2.resume(ctx.run_id)
             self.assertEqual(resumed.phase, WorkflowPhase.COMPLETED)
             self.assertEqual(resumed.task("T2")["status"], "done")

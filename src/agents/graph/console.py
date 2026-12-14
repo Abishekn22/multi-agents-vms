@@ -26,6 +26,9 @@ LIVE_HELP = f"""Live controls (type any time - the team keeps working):
   /spawn <role> <text>       Spin up an extra specialist agent for <text>
   /restart <target>          Restart a task id/role (dependents re-verify) or a phase:
                              inception | planning | build | integration
+  /models                    Show which model each agent type / tier / role uses
+  /metrics                   Show per-agent time, tokens and tokens/s so far
+  /reload                    Re-read .env now (also automatic when the file changes)
   /help                      Show this help"""
 
 
@@ -84,6 +87,15 @@ class ControlConsole:
             self._say(LIVE_HELP)
         elif cmd in {"/status", "/tasks"}:
             self._say(self.orch.status_text())
+        elif cmd == "/models":
+            self.orch.settings.reload_if_changed()
+            self._say(self.orch.router.describe())
+        elif cmd == "/metrics":
+            self._say(self.orch.metrics.format_summary() if self.orch.metrics else "Metrics are off (METRICS=false) or no run yet.")
+        elif cmd == "/reload":
+            self.orch.settings.reload_if_changed(force=True)
+            self.orch._configure_incepteo()
+            self._say("[Config] .env reloaded; new values apply to agents started from now on.\n" + self.orch.router.describe())
         elif cmd == "/pause":
             ctrl.pause(rest)
             self._say("[Control] Pausing: agents halt at their next step. /resume to continue, "

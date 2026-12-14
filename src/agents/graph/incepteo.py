@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from typing import Any, Callable
 
 from src.agents.llm.ollama_client import (
     OllamaClient,
     OllamaRepetitionError,
+    supported_kwargs,
     truncate_repetition_tail,
 )
 from src.agents.prompts.agents import (
@@ -137,6 +139,10 @@ class IncepteoAI:
         self.options = options
         self.history_window = history_window
         self._lock = threading.RLock()
+        self.think: bool | None = None
+        self.keep_alive: Any = None
+        self.extra_options: dict[str, Any] = {}
+        self.on_metrics: Callable[[str, float, dict[str, Any], int], None] | None = None
 
     # ----- generation helpers -------------------------------------------------------
     def _generate(
@@ -148,9 +154,16 @@ class IncepteoAI:
     ) -> str:
         full = [{"role": "system", "content": system_prompt}, *messages]
         chunks: list[str] = []
+        stats: dict[str, Any] = {}
+        options = dict(self.options or {})
+        options.update(self.extra_options)
+        extra = supported_kwargs(
+            self.client.chat_stream, think=self.think, keep_alive=self.keep_alive, stats=stats
+        )
+        started = time.monotonic()
         try:
             for chunk in self.client.chat_stream(
-                self.model, full, options=self.options, should_stop=should_stop
+                self.model, full, options=options or None, should_stop=should_stop, **extra
             ):
                 chunks.append(chunk)
                 if sink:
@@ -160,6 +173,12 @@ class IncepteoAI:
             if len(trimmed) < 80:
                 raise
             return trimmed
+        finally:
+            if self.on_metrics is not None:
+                try:
+                    self.on_metrics(self.model, time.monotonic() - started, stats, sum(len(c) for c in chunks))
+                except Exception:  # noqa: BLE001
+                    pass
         return "".join(chunks)
 
     # ----- conversation (BA mode) -------------------------------------------------

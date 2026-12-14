@@ -9,6 +9,7 @@ from src.agents.llm.ollama_client import (
     OllamaRepetitionError,
     RepetitionGuard,
     resolve_timeout,
+    supported_kwargs,
     truncate_repetition_tail,
 )
 
@@ -21,5 +22,6 @@ __all__ = [
     "OllamaRepetitionError",
     "RepetitionGuard",
     "resolve_timeout",
+    "supported_kwargs",
     "truncate_repetition_tail",
 ]
