@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "multi-agents"
 version = "0.1.0"
-description = "Multi-agent workspace with terminal chat for local Ollama LLMs"
+description = "Autonomous IncepteoAI-led multi-agent software delivery on local Ollama LLMs"
 requires-python = ">=3.10"
 dependencies = []
 

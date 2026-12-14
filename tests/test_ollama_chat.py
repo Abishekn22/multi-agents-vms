@@ -20,6 +20,7 @@ from src.agents.chat import (
 from src.agents.llm.ollama_client import (
     DEFAULT_OLLAMA_OPTIONS,
     DEFAULT_OLLAMA_TIMEOUT,
+    OllamaCancelledError,
     OllamaClient,
     OllamaError,
     OllamaRepetitionError,
@@ -124,6 +125,26 @@ class TestOllamaClient(unittest.TestCase):
                 break
         self.assertIsNotNone(loop_reason)
 
+    def test_json_format_payload_and_stop_signal(self) -> None:
+        ndjson = "\n".join(
+            json.dumps({"message": {"role": "assistant", "content": c}, "done": False}) for c in ["{", "}", " "]
+        )
+        captured = []
+
+        def fake_urlopen(req, timeout=None):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            return FakeHTTPResponse(ndjson)
+
+        client = OllamaClient()
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            self.assertEqual("".join(client.chat_stream("m", [{"role": "user", "content": "x"}], response_format="json")), "{} ")
+        self.assertEqual(captured[0]["format"], "json")
+        self.assertIn("num_ctx", captured[0]["options"])
+        calls = iter([False, True])
+        with patch("urllib.request.urlopen", return_value=FakeHTTPResponse(ndjson)):
+            with self.assertRaises(OllamaCancelledError):
+                list(client.chat_stream("m", [{"role": "user", "content": "x"}], should_stop=lambda: next(calls)))
+
     def test_chat_non_streaming(self) -> None:
         body = json.dumps({"message": {"role": "assistant", "content": "Pong"}})
         client = OllamaClient()
@@ -168,14 +189,20 @@ class TestOllamaClient(unittest.TestCase):
 
 
 class TestSystemPromptResolution(unittest.TestCase):
-    def test_hardcoded_three_agent_prompts_exist(self) -> None:
-        for key in ("agent_01", "agent_02a", "agent_02b", "agent_03", "default"):
+    def test_hardcoded_team_prompts_exist(self) -> None:
+        for key in ("incepteo", "incepteo_spec", "planner", "specialist", "integrator", "agent_01", "agent_03", "default"):
             self.assertIn(key, SYSTEM_PROMPTS)
-        self.assertIn("GLOBAL ENGINEERING STANDARDS", SYSTEM_PROMPTS["agent_01"])
-        self.assertIn("BACKEND_REQUIRED", SYSTEM_PROMPTS["agent_01"])
-        self.assertIn("complete_worker", SYSTEM_PROMPTS["agent_02a"])
-        self.assertIn("activated", SYSTEM_PROMPTS["agent_02b"])
+        self.assertIn("IncepteoAI", SYSTEM_PROMPTS["incepteo"])
+        self.assertIn("Business Analyst", SYSTEM_PROMPTS["incepteo"])
+        self.assertIn("REQUIREMENT_UPDATE", SYSTEM_PROMPTS["incepteo"])
+        self.assertIn("GLOBAL ENGINEERING STANDARDS", SYSTEM_PROMPTS["incepteo_spec"])
+        self.assertIn("BACKEND_REQUIRED", SYSTEM_PROMPTS["incepteo_spec"])
+        self.assertIn("Never ask the user questions", SYSTEM_PROMPTS["incepteo_spec"])
+        self.assertIn("depends_on", SYSTEM_PROMPTS["planner"])
+        self.assertIn("complete_task", SYSTEM_PROMPTS["specialist"])
+        self.assertIn("delegate", SYSTEM_PROMPTS["integrator"])
         self.assertIn("RUNNING_LIVE", SYSTEM_PROMPTS["agent_03"])
+        self.assertNotIn("APPROVE ->", SYSTEM_PROMPTS["incepteo_spec"])
 
     def test_default_hardcoded_prompt_resolves_directly(self) -> None:
         label, text = resolve_system_prompt()
@@ -183,9 +210,9 @@ class TestSystemPromptResolution(unittest.TestCase):
         self.assertEqual(text, SYSTEM_PROMPTS[DEFAULT_PROMPT_NAME])
 
     def test_named_hardcoded_prompt(self) -> None:
-        label, text = resolve_system_prompt(prompt_name="agent_02a")
-        self.assertEqual(label, "agent_02a")
-        self.assertEqual(text, SYSTEM_PROMPTS["agent_02a"])
+        label, text = resolve_system_prompt(prompt_name="planner")
+        self.assertEqual(label, "planner")
+        self.assertEqual(text, SYSTEM_PROMPTS["planner"])
 
     def test_unknown_prompt_raises_value_error(self) -> None:
         with self.assertRaises(ValueError):
@@ -297,9 +324,9 @@ class TestChatSessionAndCLI(unittest.TestCase):
         client = OllamaClient()
         session = ChatSession(client=client, model="llama3.2", system_prompt="Initial", stream=False)
         out = io.StringIO()
-        self.assertTrue(handle_command("/prompt agent_03", session, out=out))
-        self.assertEqual(session.prompt_label, "agent_03")
-        self.assertEqual(session.system_prompt, SYSTEM_PROMPTS["agent_03"])
+        self.assertTrue(handle_command("/prompt integrator", session, out=out))
+        self.assertEqual(session.prompt_label, "integrator")
+        self.assertEqual(session.system_prompt, SYSTEM_PROMPTS["integrator"])
 
         self.assertTrue(handle_command("/system Updated prompt", session, out=out))
         self.assertEqual(session.system_prompt, "Updated prompt")
@@ -332,14 +359,14 @@ class TestChatSessionAndCLI(unittest.TestCase):
                     "--model",
                     "llama3.2",
                     "--prompt-name",
-                    "agent_01",
+                    "incepteo",
                     "--prompt",
                     "Status?",
                     "--no-stream",
                 ]
             )
         self.assertEqual(code, 0)
-        self.assertEqual(captured[0]["messages"][0]["content"], SYSTEM_PROMPTS["agent_01"])
+        self.assertEqual(captured[0]["messages"][0]["content"], SYSTEM_PROMPTS["incepteo"])
 
     def test_main_list_prompts_and_runs(self) -> None:
         self.assertEqual(main(["--list-prompts"]), 0)

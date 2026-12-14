@@ -5,23 +5,28 @@ from __future__ import annotations
 from pathlib import Path
 
 from src.agents.prompts.agents import (
-    AGENT_01_PROMPT,
-    AGENT_02A_PROMPT,
-    AGENT_02B_PROMPT,
-    AGENT_03_PROMPT,
+    INCEPTEO_CHAT_PROMPT,
+    INCEPTEO_SPEC_PROMPT,
+    INTEGRATOR_PROMPT,
+    PLANNER_PROMPT,
+    build_specialist_prompt,
 )
 
 
 PROMPTS_DIR = Path(__file__).resolve().parent
-DEFAULT_PROMPT_NAME = "agent_01"
+DEFAULT_PROMPT_NAME = "incepteo"
 
 # Hardcoded system prompts available in src/agents/prompts/.
 # Any .txt or .md files placed in src/agents/prompts/ are also auto-discovered by stem name.
 SYSTEM_PROMPTS: dict[str, str] = {
-    "agent_01": AGENT_01_PROMPT,
-    "agent_02a": AGENT_02A_PROMPT,
-    "agent_02b": AGENT_02B_PROMPT,
-    "agent_03": AGENT_03_PROMPT,
+    "incepteo": INCEPTEO_CHAT_PROMPT,
+    "incepteo_spec": INCEPTEO_SPEC_PROMPT,
+    "planner": PLANNER_PROMPT,
+    "specialist": build_specialist_prompt("software", "S1", []),
+    "integrator": INTEGRATOR_PROMPT,
+    # Legacy aliases from the former fixed 3-agent pipeline.
+    "agent_01": INCEPTEO_SPEC_PROMPT,
+    "agent_03": INTEGRATOR_PROMPT,
     "default": (
         "You are a helpful, concise, and accurate AI assistant."
     ),

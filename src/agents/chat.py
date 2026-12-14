@@ -1,4 +1,4 @@
-"""Terminal CLI for the 3-agent Ollama software team and direct prompt chat."""
+"""Terminal CLI: IncepteoAI-led autonomous software team, and direct Ollama prompt chat."""
 
 from __future__ import annotations
 
@@ -8,7 +8,15 @@ import subprocess
 import sys
 from typing import Any, Callable, TextIO
 
+from src.agents.graph.console import (
+    LIVE_HELP,
+    ConsoleDispatcher,
+    ControlConsole,
+    LineReader,
+)
+from src.agents.graph.incepteo import INCEPTEO_NAME, is_build_intent
 from src.agents.graph.orchestrator import MultiAgentOrchestrator
+from src.agents.observability.tracker import ProjectContext, WorkflowPhase
 from src.agents.llm.ollama_client import (
     OllamaClient,
     OllamaError,
@@ -278,11 +286,152 @@ def run_chat_loop(
             out.flush()
 
 
+INCEPTEO_HELP = f"""{INCEPTEO_NAME} commands (before/after a build):
+  <plain text>          Discuss your product with {INCEPTEO_NAME} (BA-style requirement elicitation)
+  /build [notes]        Start the autonomous build now (no approval gates; you can steer live)
+  /status               Status of the current/last run
+  /continue             Continue a stopped run, or apply queued changes to a finished one
+  /resume <run_id>      Resume a saved run
+  /runs                 List saved runs
+  /help                 Show this help
+  /exit                 Quit
+
+{LIVE_HELP}"""
+
+
+def _run_with_console(
+    orchestrator: MultiAgentOrchestrator,
+    action: Callable[[], ProjectContext],
+    reader: LineReader | None,
+) -> ProjectContext | None:
+    """Run the orchestrator while a background console keeps accepting human commands."""
+    dispatcher = None
+    if reader is not None:
+        console = orchestrator.console or ControlConsole(orchestrator, out=orchestrator.out)
+        dispatcher = ConsoleDispatcher(reader, console).start()
+    try:
+        return action()
+    finally:
+        if dispatcher is not None:
+            dispatcher.stop()
+
+
+def run_incepteo_session(
+    orchestrator: MultiAgentOrchestrator,
+    reader: LineReader,
+    out: TextIO = sys.stdout,
+) -> ProjectContext | None:
+    """Interactive entry point: chat with IncepteoAI like a BA, then build continuously."""
+    console = ControlConsole(orchestrator, out=out)
+    history: list[dict[str, str]] = []
+    ctx: ProjectContext | None = None
+
+    def write(text: str) -> None:
+        orchestrator._write_out(text)
+
+    def start_build(extra: str = "") -> None:
+        nonlocal ctx
+        user_lines = [m["content"] for m in history if m["role"] == "user" and not is_build_intent(m["content"])]
+        if extra:
+            user_lines.append(extra)
+        if not user_lines:
+            write(f"{INCEPTEO_NAME}: Tell me what you'd like to build first.\n")
+            return
+        prompt = "\n".join(user_lines)
+        ctx = _run_with_console(orchestrator, lambda: orchestrator.run_new(prompt, chat_history=history), reader)
+
+    def continue_run() -> None:
+        nonlocal ctx
+        if ctx is None:
+            write("No run yet. Describe your app and type /build.\n")
+            return
+        current = ctx
+        ctx = _run_with_console(orchestrator, lambda: orchestrator.execute(current), reader)
+
+    write(
+        f"\n{INCEPTEO_NAME}: Hi! I'm {INCEPTEO_NAME}, your business analyst. Tell me about the product "
+        "you want to build - who it's for and what it must do. When you're ready, type /build "
+        "(or just say 'build it') and the team will deliver it end-to-end. /help for commands.\n"
+    )
+    while True:
+        write("\nYou: ")
+        try:
+            line = reader.get()
+        except KeyboardInterrupt:
+            write("\nGoodbye!\n")
+            return ctx
+        if line is None:
+            write("\nGoodbye!\n")
+            return ctx
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            if text.startswith("/"):
+                cmd, _, arg = text.partition(" ")
+                cmd = cmd.lower()
+                arg = arg.strip()
+                if cmd in {"/exit", "/quit"}:
+                    write("Goodbye!\n")
+                    return ctx
+                if cmd in {"/help", "/?"}:
+                    write(INCEPTEO_HELP + "\n")
+                elif cmd == "/build":
+                    if ctx is not None and ctx.phase != WorkflowPhase.USER_PROMPT:
+                        if arg:
+                            console.handle_line(f"/req {arg}")
+                        continue_run()
+                    else:
+                        start_build(arg)
+                elif cmd == "/runs":
+                    for item in orchestrator.store.list_runs()[:20]:
+                        write(f"  {item['run_id']} | {item['phase']} | {item['application_name'] or '(unnamed)'}\n")
+                elif cmd == "/resume":
+                    if not arg:
+                        write("Usage: /resume <run_id>\n")
+                    else:
+                        ctx = _run_with_console(orchestrator, lambda: orchestrator.resume(arg), reader)
+                elif cmd == "/continue":
+                    continue_run()
+                elif cmd in {"/req", "/assign", "/tell", "/spawn", "/restart"}:
+                    if ctx is None:
+                        write("No run yet - just describe the change to IncepteoAI.\n")
+                    else:
+                        console.handle_line(text)
+                        continue_run()
+                else:
+                    console.handle_line(text)
+                continue
+
+            if ctx is None:
+                write(f"\n{INCEPTEO_NAME}: ")
+                reply, _, ready = orchestrator.incepteo.chat(history, text, sink=write)
+                write("\n")
+                if ready:
+                    write(f"\n[{INCEPTEO_NAME}] Great - handing over to the delivery team now.\n")
+                    start_build()
+            else:
+                write(f"\n{INCEPTEO_NAME}: ")
+                reply, update, ready = orchestrator.incepteo.chat(
+                    ctx.chat_history, text, live_status=orchestrator.status_text(),
+                    spec=ctx.requirements_spec, sink=write,
+                )
+                write("\n")
+                if update:
+                    write(f"[{INCEPTEO_NAME}] Requirement change detected -> applying: {update}\n")
+                    console.handle_line(f"/req {update}")
+                    continue_run()
+                elif ready and ctx.phase in {WorkflowPhase.STOPPED, WorkflowPhase.FAILED}:
+                    continue_run()
+        except OllamaError as exc:
+            write(f"\nError: {exc}\n")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser."""
     parser = argparse.ArgumentParser(
         description=(
-            "Multi-agent parallel software delivery system (team mode) "
+            f"Autonomous multi-agent software delivery led by {INCEPTEO_NAME} (team mode), "
             "or direct Ollama prompt chat (chat mode)."
         )
     )
@@ -291,99 +440,46 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["team", "chat"],
         default="team",
         help=(
-            "'team' runs Stage 1 (Agent 01) -> Approval -> Stage 2 Parallel (02A+02B) -> Stage 3 (Agent 03); "
-            "'chat' starts a direct single-prompt chat. Default: team."
+            f"'team' (default): chat with {INCEPTEO_NAME}, then IncepteoAI -> Planner -> dynamic "
+            "parallel specialists -> Integrator, continuously. 'chat': direct single-prompt chat."
         ),
     )
+    parser.add_argument("-m", "--model", default=os.environ.get("OLLAMA_MODEL"),
+                        help="Ollama model name (e.g., qwen2.5-coder, llama3.2).")
+    parser.add_argument("-i", "--idea", default=None,
+                        help="Requirement prompt: skip the IncepteoAI chat and build immediately.")
+    parser.add_argument("--resume", default=None, help="Resume a saved workflow run by run_id.")
+    parser.add_argument("--list-runs", action="store_true", help="List saved workflow runs and exit.")
     parser.add_argument(
-        "-m",
-        "--model",
-        default=os.environ.get("OLLAMA_MODEL"),
-        help="Ollama model name (e.g., qwen2.5-coder, llama3.2).",
+        "--control", nargs="+", metavar=("RUN_ID", "COMMAND"), default=None,
+        help=("Steer a live run from another terminal, e.g. "
+              "--control <run_id> /pause   or   --control <run_id> /assign T3 use dark mode"),
     )
-    parser.add_argument(
-        "-i",
-        "--idea",
-        default=None,
-        help="Application or website requirement prompt for team mode.",
-    )
-    parser.add_argument(
-        "--resume",
-        default=None,
-        help="Resume a saved three-agent workflow by run_id.",
-    )
-    parser.add_argument(
-        "--list-runs",
-        action="store_true",
-        help="List saved three-agent workflow runs and exit.",
-    )
-    parser.add_argument(
-        "--max-steps",
-        type=int,
-        default=40,
-        help="Maximum build tool steps for Agent 03 in team mode (default: 40).",
-    )
-    parser.add_argument(
-        "-n",
-        "--prompt-name",
-        default=DEFAULT_PROMPT_NAME,
-        help=(
-            "Hardcoded prompt name in src/agents/prompts/ for chat mode "
-            f"(default: {DEFAULT_PROMPT_NAME})."
-        ),
-    )
-    parser.add_argument(
-        "-s",
-        "--system",
-        default=None,
-        help="Optional inline system prompt override for chat mode.",
-    )
-    parser.add_argument(
-        "--system-file",
-        default=None,
-        help="Optional path to a UTF-8 system prompt file for chat mode.",
-    )
-    parser.add_argument(
-        "-p",
-        "--prompt",
-        default=None,
-        help="Optional single user prompt for one-shot chat mode.",
-    )
-    parser.add_argument(
-        "--host",
-        default=None,
-        help="Ollama server URL (default: OLLAMA_HOST or http://localhost:11434).",
-    )
-    parser.add_argument(
-        "--timeout",
-        type=float,
-        default=None,
-        help=(
-            "Ollama HTTP request/chunk timeout in seconds "
-            "(default: OLLAMA_TIMEOUT or 600; 0 disables timeout)."
-        ),
-    )
-    parser.add_argument(
-        "--temperature",
-        type=float,
-        default=None,
-        help="Sampling temperature (e.g., 0.7).",
-    )
-    parser.add_argument(
-        "--no-stream",
-        action="store_true",
-        help="Disable token streaming in chat mode.",
-    )
-    parser.add_argument(
-        "--list-models",
-        action="store_true",
-        help="List locally available Ollama models and exit.",
-    )
-    parser.add_argument(
-        "--list-prompts",
-        action="store_true",
-        help="List hardcoded system prompts in src/agents/prompts/ and exit.",
-    )
+    parser.add_argument("--max-steps", type=int, default=18,
+                        help="Step budget per specialist agent (default: 18).")
+    parser.add_argument("--max-integration-steps", type=int, default=32,
+                        help="Step budget for the Integrator (default: 32).")
+    parser.add_argument("--max-parallel", type=int, default=int(os.environ.get("AGENTS_MAX_PARALLEL", "4")),
+                        help="Maximum agents running at the same time (default: 4). "
+                             "Set OLLAMA_NUM_PARALLEL on the Ollama server to match.")
+    parser.add_argument("--max-tasks", type=int, default=14,
+                        help="Upper bound on planned tasks/agents (default: 14).")
+    parser.add_argument("--no-console", action="store_true",
+                        help="Do not read live commands from stdin during a run.")
+    parser.add_argument("-n", "--prompt-name", default=DEFAULT_PROMPT_NAME,
+                        help=("Hardcoded prompt name in src/agents/prompts/ for chat mode "
+                              f"(default: {DEFAULT_PROMPT_NAME})."))
+    parser.add_argument("-s", "--system", default=None, help="Inline system prompt override for chat mode.")
+    parser.add_argument("--system-file", default=None, help="Path to a UTF-8 system prompt file for chat mode.")
+    parser.add_argument("-p", "--prompt", default=None, help="Single user prompt for one-shot chat mode.")
+    parser.add_argument("--host", default=None,
+                        help="Ollama server URL (default: OLLAMA_HOST or http://localhost:11434).")
+    parser.add_argument("--timeout", type=float, default=None,
+                        help="Ollama HTTP timeout in seconds (default: OLLAMA_TIMEOUT or 600; 0 disables).")
+    parser.add_argument("--temperature", type=float, default=None, help="Sampling temperature (e.g., 0.7).")
+    parser.add_argument("--no-stream", action="store_true", help="Disable token streaming in chat mode.")
+    parser.add_argument("--list-models", action="store_true", help="List local Ollama models and exit.")
+    parser.add_argument("--list-prompts", action="store_true", help="List hardcoded system prompts and exit.")
     return parser
 
 
@@ -405,10 +501,20 @@ def main(argv: list[str] | None = None) -> int:
         else:
             for item in runs:
                 app = item["application_name"] or "(unnamed)"
-                print(
-                    f"{item['run_id']} | phase={item['phase']} | "
-                    f"app={app} | model={item['model']}"
-                )
+                print(f"{item['run_id']} | phase={item['phase']} | app={app} | model={item['model']}")
+        return 0
+
+    if args.control:
+        if len(args.control) < 2:
+            print("Usage: --control <run_id> <command>", file=sys.stderr)
+            return 1
+        run_id, command = args.control[0], " ".join(args.control[1:])
+        store = RunStore()
+        if not store.path_for(run_id).is_file():
+            print(f"Error: run not found: {run_id}", file=sys.stderr)
+            return 1
+        path = store.append_control(run_id, command)
+        print(f"Queued for run {run_id}: {command}  ({path})")
         return 0
 
     try:
@@ -447,19 +553,23 @@ def main(argv: list[str] | None = None) -> int:
             model=model,
             options=options,
             max_build_steps=args.max_steps,
+            max_integration_steps=args.max_integration_steps,
+            max_parallel=args.max_parallel,
+            max_tasks=args.max_tasks,
         )
+        use_console = not args.no_console
+        reader = LineReader().start() if use_console else None
         try:
             if args.resume:
-                orchestrator.resume(args.resume)
+                _run_with_console(orchestrator, lambda: orchestrator.resume(args.resume), reader)
                 return 0
-            idea = args.idea
-            if not idea:
-                print("Multi-Agent Parallel Software Delivery System")
-                idea = input("Describe the application or website you want to build:\n> ").strip()
-            if not idea:
-                print("Error: Application requirements prompt cannot be empty.", file=sys.stderr)
+            if args.idea:
+                _run_with_console(orchestrator, lambda: orchestrator.run_new(args.idea), reader)
+                return 0
+            if reader is None:
+                print("Error: provide --idea when --no-console is used.", file=sys.stderr)
                 return 1
-            orchestrator.run_new(idea)
+            run_incepteo_session(orchestrator, reader)
             return 0
         except (EOFError, KeyboardInterrupt):
             print("\nInterrupted. Progress was checkpointed under data/runs/.")
