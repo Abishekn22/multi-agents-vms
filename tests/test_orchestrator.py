@@ -175,7 +175,8 @@ class Harness:
             input_fn=no_input,
             out=self.out,
             controller=self.controller,
-            settings=kwargs.pop("settings", None) or Settings(env_file=None, environ={}),
+            # These tests cover loops, control and scheduling; the frontend gate has its own tests.
+            settings=kwargs.pop("settings", None) or Settings(env_file=None, environ={"FRONTEND_CHECKS": "false"}),
             **kwargs,
         )
 
@@ -386,7 +387,7 @@ class TestHumanControl(unittest.TestCase):
 
             h2 = MultiAgentOrchestrator(client=client, model="fake-model", runs_dir=h.orch.store.runs_dir,
                                         projects_root=h.orch.projects_root, input_fn=no_input, out=io.StringIO(),
-                                        settings=Settings(env_file=None, environ={}))
+                                        settings=Settings(env_file=None, environ={"FRONTEND_CHECKS": "false"}))
             resumed = h2.resume(ctx.run_id)
             self.assertEqual(resumed.phase, WorkflowPhase.COMPLETED)
             self.assertEqual(resumed.task("T2")["status"], "done")

@@ -8,7 +8,7 @@ import subprocess
 import sys
 from typing import Any, Callable, TextIO
 
-from src.agents.config import DEFAULT_ENV_FILE, ModelRouter, Settings
+from src.agents.config import DEFAULT_ENV_FILE, PROJECT_HOME, ModelRouter, Settings, resolve_storage_path
 from src.agents.graph.console import (
     LIVE_HELP,
     ConsoleDispatcher,
@@ -497,8 +497,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{name}: {preview}")
         return 0
 
+    settings = Settings(env_file=args.env_file)
+    runs_dir = resolve_storage_path(settings.get("RUNS_DIR"), PROJECT_HOME / "data" / "runs")
+    projects_dir = resolve_storage_path(settings.get("PROJECTS_DIR"), PROJECT_HOME / "Projects")
+
     if args.list_runs:
-        runs = RunStore().list_runs()
+        runs = RunStore(runs_dir).list_runs()
         if not runs:
             print("No saved workflow runs found.")
         else:
@@ -512,7 +516,7 @@ def main(argv: list[str] | None = None) -> int:
             print("Usage: --control <run_id> <command>", file=sys.stderr)
             return 1
         run_id, command = args.control[0], " ".join(args.control[1:])
-        store = RunStore()
+        store = RunStore(runs_dir)
         if not store.path_for(run_id).is_file():
             print(f"Error: run not found: {run_id}", file=sys.stderr)
             return 1
@@ -539,7 +543,6 @@ def main(argv: list[str] | None = None) -> int:
                 print(name)
         return 0
 
-    settings = Settings(env_file=args.env_file)
     if args.model:
         settings.set_override("MODEL_DEFAULT", args.model)
     probe = ModelRouter(settings, fallback_model="")
@@ -571,8 +574,11 @@ def main(argv: list[str] | None = None) -> int:
             max_parallel=args.max_parallel,
             max_tasks=args.max_tasks,
             settings=settings,
+            runs_dir=runs_dir,
+            projects_root=projects_dir,
         )
         print(orchestrator.router.describe())
+        print(f"Runs: {runs_dir}\nProjects: {projects_dir}")
         orchestrator.preflight()  # verify + warm models in the background while you chat
         use_console = not args.no_console
         reader = LineReader().start() if use_console else None

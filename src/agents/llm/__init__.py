@@ -1,6 +1,8 @@
 """LLM client integrations."""
 
 from src.agents.llm.ollama_client import (
+    ConcurrencyGate,
+    OllamaStallError,
     DEFAULT_OLLAMA_OPTIONS,
     DEFAULT_OLLAMA_TIMEOUT,
     OllamaCancelledError,
@@ -14,6 +16,8 @@ from src.agents.llm.ollama_client import (
 )
 
 __all__ = [
+    "ConcurrencyGate",
+    "OllamaStallError",
     "DEFAULT_OLLAMA_OPTIONS",
     "DEFAULT_OLLAMA_TIMEOUT",
     "OllamaCancelledError",

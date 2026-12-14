@@ -22,7 +22,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-DEFAULT_ENV_FILE = Path(".env")
+PROJECT_HOME = Path(__file__).resolve().parents[2]
+DEFAULT_ENV_FILE = PROJECT_HOME / ".env"
 TIERS = ("light", "standard", "heavy")
 AGENT_TYPES = ("incepteo", "planner", "specialist", "integrator")
 
@@ -48,6 +49,10 @@ DEFAULTS: dict[str, str] = {
     "LLM_JSON_SCHEMA": "true",
     "LLM_PREFIX_CACHE_FRIENDLY": "true",
     "LLM_TEMPERATURE_TOOLS": "0.2",
+    "LLM_FIRST_TOKEN_TIMEOUT": "1800",
+    "LLM_STREAM_TIMEOUT": "300",
+    "LLM_MAX_INFLIGHT": "auto",
+    "LLM_ADAPTIVE_CONCURRENCY": "true",
     # agents & scheduling
     "AGENTS_MAX_PARALLEL": "4",
     "AGENTS_MAX_TASKS": "14",
@@ -62,8 +67,15 @@ DEFAULTS: dict[str, str] = {
     "AUTO_CHECKS": "true",
     "AUTO_CHECK_ROUNDS": "2",
     "CONTRACT_CHECK": "true",
+    "FRONTEND_CHECKS": "true",
+    "FRONTEND_BUILD_CHECK": "true",
+    "FRONTEND_GATE_ROUNDS": "2",
+    "FRONTEND_AUTOFIX": "true",
     # observability
     "METRICS": "true",
+    # storage (relative paths are resolved against the project folder, not the cwd)
+    "RUNS_DIR": "data/runs",
+    "PROJECTS_DIR": "Projects",
 }
 
 _TRUE = {"1", "true", "yes", "on", "y"}
@@ -198,6 +210,14 @@ class Settings:
             return int(raw)
         except ValueError:
             return raw  # e.g. "30m"
+
+
+def resolve_storage_path(value: str, default: Path) -> Path:
+    """Relative storage paths resolve against the project folder, never the cwd."""
+    if not value:
+        return default
+    path = Path(value).expanduser()
+    return path if path.is_absolute() else PROJECT_HOME / path
 
 
 @dataclass(frozen=True)

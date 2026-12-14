@@ -41,7 +41,9 @@ from src.agents.graph.planning import (
     validate_plan,
 )
 from src.agents.llm.ollama_client import (
+    ConcurrencyGate,
     OllamaCancelledError,
+    OllamaStallError,
     OllamaClient,
     OllamaError,
     OllamaRepetitionError,
@@ -59,12 +61,22 @@ from src.agents.observability.tracker import (
     parse_phase,
 )
 from src.agents.prompts.agents import (
+    FRONTEND_PLANNING_HINT,
     PLANNER_CONTRACT_FIRST_HINT,
     PLANNER_DELTA_PROMPT,
     PLANNER_PROMPT,
     PLANNER_SCAFFOLD_HINT,
     build_integrator_prompt,
     build_specialist_prompt,
+    react_vite_conventions,
+)
+from src.agents.tools.frontend_checks import (
+    AUTO_FIXABLE,
+    auto_fix,
+    check_frontend,
+    find_frontend_apps,
+    format_issues,
+    paths_in_build_output,
 )
 from src.agents.tools.checks import contract_check, format_contract_report, static_check_files
 from src.agents.tools.templates import apply_templates, detect_templates
@@ -123,7 +135,7 @@ def tool_schema(actions: list[str]) -> dict[str, Any]:
             "action": {"type": "string", "enum": actions},
             "files": {"type": "array", "items": {"type": "object", "properties": {"path": _STR, "content": _STR}, "required": ["path", "content"]}},
             "edits": {"type": "array", "items": {"type": "object", "properties": {"search": _STR, "replace": _STR}, "required": ["search", "replace"]}},
-            "path": _STR, "command": _STR, "message": _STR, "summary": _STR,
+            "path": _STR, "to": _STR, "command": _STR, "message": _STR, "summary": _STR,
             "done": {"type": "boolean"},
             "files_created": _STR_LIST, "interfaces": _STR, "notes": _STR,
             "report": {"type": "object"},
@@ -133,8 +145,8 @@ def tool_schema(actions: list[str]) -> dict[str, Any]:
     }
 
 
-SPECIALIST_ACTIONS = ["write_files", "edit_file", "read_file", "list_files", "run_command", "share", "complete_task"]
-INTEGRATOR_ACTIONS = ["write_files", "edit_file", "read_file", "list_files", "run_command", "delegate", "complete"]
+SPECIALIST_ACTIONS = ["write_files", "edit_file", "read_file", "list_files", "rename_file", "delete_file", "run_command", "share", "complete_task"]
+INTEGRATOR_ACTIONS = ["write_files", "edit_file", "read_file", "list_files", "rename_file", "delete_file", "run_command", "delegate", "complete"]
 
 
 class WorkflowViolationError(RuntimeError):
@@ -335,6 +347,8 @@ class MultiAgentOrchestrator:
         self.settings = settings or Settings()
         self.router = ModelRouter(self.settings, fallback_model=model)
         self._clients: dict[str, OllamaClient] = {}
+        self._gates: dict[str, ConcurrencyGate] = {}
+        self._gates_lock = threading.Lock()
         self.metrics: MetricsCollector | None = None
         self._preflight_done_for = -1
         self.controller = controller or RunController()
@@ -378,6 +392,10 @@ class MultiAgentOrchestrator:
         changed = self.settings.reload_if_changed()
         if changed:
             self._configure_incepteo()
+            with self._gates_lock:
+                for gate in self._gates.values():
+                    if not getattr(gate, "adapted", False):
+                        gate.set_limit(self._configured_inflight())
             if announce:
                 self._log("Config", ".env changed -> reloaded (applies to newly started agents)")
             if self.metrics:
@@ -391,6 +409,46 @@ class MultiAgentOrchestrator:
         if host not in self._clients:
             self._clients[host] = OllamaClient(host=host, timeout=getattr(self.client, "timeout", None) or 0)
         return self._clients[host]
+
+    def _configured_inflight(self) -> int:
+        raw = self.settings.get("LLM_MAX_INFLIGHT").lower()
+        if raw in {"", "auto"}:
+            raw = self.settings.get("OLLAMA_NUM_PARALLEL", "")
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            return self.max_parallel
+
+    def _gate_for(self, key: str) -> ConcurrencyGate:
+        with self._gates_lock:
+            gate = self._gates.get(key)
+            if gate is None:
+                gate = ConcurrencyGate(self._configured_inflight())
+                gate.adapted = False  # type: ignore[attr-defined]
+                self._gates[key] = gate
+            return gate
+
+    def _timeouts(self) -> tuple[float | None, float | None]:
+        """(first_token, stream) timeouts; a disabled client timeout (0) disables both."""
+        client_timeout = getattr(self.client, "timeout", 600.0)
+        if client_timeout is None:
+            return 0, None
+        first = max(self.settings.get_float("LLM_FIRST_TOKEN_TIMEOUT"), float(client_timeout))
+        return first, self.settings.get_float("LLM_STREAM_TIMEOUT")
+
+    def _adapt_concurrency(self, key: str, gate: ConcurrencyGate, agent_id: str) -> None:
+        if not self.settings.get_bool("LLM_ADAPTIVE_CONCURRENCY"):
+            return
+        with self._gates_lock:
+            busy = max(gate.inflight, gate.limit)
+            new_limit = max(1, busy // 2)
+            if new_limit >= gate.limit:
+                return
+            gate.set_limit(new_limit)
+            gate.adapted = True  # type: ignore[attr-defined]
+        self._log("Orchestrator", f"Ollama is overloaded for {key} -> limiting to {new_limit} concurrent request(s); other agents wait their turn without timing out")
+        if self.metrics:
+            self.metrics.record_event("concurrency_reduced", f"{key} -> {new_limit}")
 
     def _llm_options(self, json_mode: bool) -> dict[str, Any]:
         opts: dict[str, Any] = {}
@@ -413,6 +471,7 @@ class MultiAgentOrchestrator:
         self.incepteo.client = self._client_for(ep.host)
         self.incepteo.think = self.settings.think_for("incepteo")
         self.incepteo.keep_alive = self.settings.keep_alive()
+        self.incepteo.first_token_timeout, self.incepteo.stream_timeout = self._timeouts()
         self.incepteo.extra_options = {k: v for k, v in self._llm_options(False).items() if k not in (self.options or {})}
         self.incepteo.on_metrics = lambda model, wall, stats, chars: (
             self.metrics.record_llm(INCEPTEO_NAME, model, wall, stats, chars) if self.metrics else None
@@ -602,6 +661,8 @@ class MultiAgentOrchestrator:
                             self._transition(P.BUILD, "planner", "Task graph ready")
                     elif phase == P.BUILD:
                         self._run_build()
+                        if self._jump is None:
+                            self._frontend_gate()
                         if not self._consume_jump():
                             self._transition(P.INTEGRATION, "orchestrator", "All build tasks finished")
                     elif phase == P.INTEGRATION:
@@ -683,8 +744,10 @@ class MultiAgentOrchestrator:
         model = endpoint.model or self.model
         full = [{"role": "system", "content": system_prompt}, *messages]
         fmt: Any = schema if (schema and self.settings.get_bool("LLM_JSON_SCHEMA")) else "json"
-        delays = (2.0, 5.0)
-        attempt = 0
+        gate_key = endpoint.label or model
+        gate = self._gate_for(gate_key)
+        first_timeout, stream_timeout = self._timeouts()
+        timeouts_left, transient_left = 1, 2
         while True:
             self.controller.checkpoint(agent_id)
             chunks: list[str] = []
@@ -695,10 +758,17 @@ class MultiAgentOrchestrator:
                 think=self.settings.think_for(agent_type),
                 keep_alive=self.settings.keep_alive(),
                 stats=stats,
+                first_token_timeout=first_timeout,
+                stream_timeout=stream_timeout,
             )
-            started = time.monotonic()
             after_complete = 0
+            acquired = False
             try:
+                waited = gate.acquire(lambda: self.controller.should_abort(agent_id))
+                acquired = True
+                if waited > 5 and self.metrics:
+                    self.metrics.record_event("slot_wait", f"{agent_id} waited {waited:.0f}s for {gate_key}")
+                started = time.monotonic()
                 for chunk in client.chat_stream(
                     model,
                     full,
@@ -729,14 +799,23 @@ class MultiAgentOrchestrator:
                 return truncate_repetition_tail(exc.partial_text)
             except OllamaError as exc:
                 msg = str(exc).lower()
-                transient = "timed out" in msg or "lost connection" in msg or "(5" in msg
-                if not transient or attempt >= len(delays):
+                is_timeout = "timed out" in msg or isinstance(exc, OllamaStallError)
+                transient = "lost connection" in msg or "(5" in msg
+                if is_timeout and timeouts_left > 0:
+                    timeouts_left -= 1
+                    if not isinstance(exc, OllamaStallError):
+                        self._adapt_concurrency(gate_key, gate, agent_id)
+                elif transient and transient_left > 0:
+                    transient_left -= 1
+                    time.sleep(2.0)
+                else:
                     raise
                 if self.tracker:
                     self.tracker.record_event(agent_id, "llm_retry", "warning", str(exc)[:300])
-                self._log(agent_id, f"LLM call failed transiently ({_short(exc, 120)}); retrying")
-                time.sleep(delays[attempt])
-                attempt += 1
+                self._log(agent_id, f"LLM call failed ({_short(exc, 110)}); retrying once")
+            finally:
+                if acquired:
+                    gate.release()
 
     def _stream_sink(self, prefix: str) -> Callable[[str], None]:
         self._write_out(prefix)
@@ -796,6 +875,31 @@ class MultiAgentOrchestrator:
                 )
         self._checkpoint(force=True)
 
+    def _frontend_stack(self) -> tuple[bool, bool]:
+        """(is_react_vite, uses_tailwind) for convention prompts."""
+        ctx = self.context
+        if ctx is None:
+            return False, False
+        templates = ctx.scaffold.get("templates", []) if ctx.scaffold else []
+        spec = ctx.requirements_spec.lower()
+        react = "react-vite" in templates or (bool(re.search(r"\breact\b", spec)) and not re.search(r"\b(next\.?js|react native)\b", spec))
+        tailwind = "tailwind" in templates or "tailwind" in spec
+        if self.workspace is not None:
+            pkg = self.workspace.project_root / "frontend" / "package.json"
+            if pkg.is_file():
+                text = pkg.read_text(encoding="utf-8", errors="replace")
+                react = react or ('"react"' in text and '"vite"' in text)
+                tailwind = tailwind or '"tailwindcss"' in text
+        return react, tailwind
+
+    def _conventions_for(self, scope: list[str] | None) -> str:
+        react, tailwind = self._frontend_stack()
+        if not react:
+            return ""
+        if scope is not None and scope and not any(s == "" or s.startswith("frontend") for s in scope):
+            return ""
+        return react_vite_conventions(tailwind)
+
     def _apply_scaffold(self) -> None:
         """Write runnable starter templates instantly (no LLM) when the stack is recognised."""
         ctx = self.context
@@ -848,6 +952,8 @@ class MultiAgentOrchestrator:
         planner_prompt = PLANNER_PROMPT
         if self.settings.get_bool("SCHEDULING_CONTRACT_FIRST") and ctx.backend_required:
             planner_prompt += PLANNER_CONTRACT_FIRST_HINT
+        if self._frontend_stack()[0]:
+            planner_prompt += FRONTEND_PLANNING_HINT
         if ctx.scaffold.get("files"):
             planner_prompt += PLANNER_SCAFFOLD_HINT.format(
                 templates=", ".join(ctx.scaffold["templates"]), files=ctx.scaffold["files"]
@@ -1098,6 +1204,7 @@ class MultiAgentOrchestrator:
             task["role"], agent_id, task["scope"],
             edit_mode=self.settings.get("EDIT_MODE").lower(),
             single_turn=self.settings.get_bool("AGENT_SINGLE_TURN_COMPLETE"),
+            conventions=self._conventions_for(task["scope"]),
         )
         return self._agent_loop(
             agent_id=agent_id,
@@ -1329,7 +1436,7 @@ class MultiAgentOrchestrator:
                     ledger["rejected_completion"] = True
                     feedback = "You have not written any of your deliverables yet. Write them now, then complete."
                 else:
-                    gate = self._auto_check_gate(label, ledger)
+                    gate = self._auto_check_gate(label, ledger, None if allow_servers else (allowed_prefixes or []))
                     if gate is None:
                         self._log(label, f"#{step} {action}")
                         return self._make_result(action_obj, ledger)
@@ -1348,7 +1455,7 @@ class MultiAgentOrchestrator:
                     and '"rejected' not in feedback
                     and '"ok": false' not in feedback
                 ):
-                    gate = self._auto_check_gate(label, ledger)
+                    gate = self._auto_check_gate(label, ledger, allowed_prefixes or [])
                     if gate is None:
                         self._log(label, f"#{step} done (single-turn completion)")
                         return self._make_result(action_obj, ledger)
@@ -1357,8 +1464,27 @@ class MultiAgentOrchestrator:
                 state["messages"].append({"role": "user", "content": feedback})
             self._checkpoint()
 
-    def _auto_check_gate(self, label: str, ledger: dict[str, Any]) -> str | None:
-        """Syntax-check this agent's files before it may finish. Returns feedback or None."""
+    def _scoped_frontend_failures(self, files: list[str], scope: list[str] | None) -> list[dict[str, str]]:
+        """Frontend integrity errors in this agent's own files (teammates' pending work excluded)."""
+        if not self.settings.get_bool("FRONTEND_CHECKS") or self.workspace is None:
+            return []
+        if not any(f.startswith("frontend/") or f.endswith((".jsx", ".tsx")) for f in files):
+            return []
+        mine = set(files)
+        out: list[dict[str, str]] = []
+        for issue in check_frontend(self.workspace.project_root):
+            if issue["severity"] != "error" or issue["path"] not in mine:
+                continue
+            target = issue.get("target", "")
+            if issue["code"] == "missing-module" and scope and not any(
+                s == "" or (target.startswith(s) if s.endswith("/") else target == s) for s in scope
+            ):
+                continue  # a teammate may still create it; the post-build gate re-checks
+            out.append({"path": issue["path"], "error": issue["message"]})
+        return out
+
+    def _auto_check_gate(self, label: str, ledger: dict[str, Any], scope: list[str] | None = None) -> str | None:
+        """Syntax/integrity-check this agent's files before it may finish. Returns feedback or None."""
         if not self.settings.get_bool("AUTO_CHECKS") or self.workspace is None:
             return None
         files = list(ledger.get("files", {}))
@@ -1366,6 +1492,8 @@ class MultiAgentOrchestrator:
             return None
         started = time.monotonic()
         failures = static_check_files(self.workspace.project_root, files)
+        if scope is not None:
+            failures += self._scoped_frontend_failures(files, scope)
         if self.metrics:
             self.metrics.record_command(label, "auto-check", time.monotonic() - started, 1 if failures else 0)
         if not failures:
@@ -1378,7 +1506,7 @@ class MultiAgentOrchestrator:
         ledger["autocheck_rounds"] = rounds + 1
         ledger["fix_allowed"] = True
         self._log(label, f"auto-check found {len(failures)} problem(s); sending back for a fix")
-        details = "; ".join(f"{f['path']}: {_short(f['error'], 300)}" for f in failures[:6])
+        details = "; ".join(f"{f['path']}: {_short(f['error'], 300)}" for f in failures[:8])
         return json.dumps({"ok": False, "auto_check_failed": details,
                            "instruction": "Fix these with edit_file (or write_files), then finish again."})
 
@@ -1468,6 +1596,9 @@ class MultiAgentOrchestrator:
                 self._log(label, f"#{step} write_files -> {', '.join(written) or 'no changes'}")
                 return json.dumps({"ok": changed_any, "results": results}), changed_any
 
+            if action in {"rename_file", "delete_file"}:
+                return self._file_op_action(action_obj, action, agent_id, label, step, ledger, allowed_prefixes)
+
             if action == "edit_file":
                 return self._edit_file_action(action_obj, agent_id, label, step, ledger, allowed_prefixes, rewrite_limit)
 
@@ -1510,6 +1641,42 @@ class MultiAgentOrchestrator:
             self.tracker.add_failed_task(f"[{label}] {action}", str(exc))
             self._log(label, f"#{step} {action} error -> {_short(exc, 160)}")
             return json.dumps({"ok": False, "error": str(exc)}), False
+
+    def _file_op_action(
+        self,
+        action_obj: dict[str, Any],
+        action: str,
+        agent_id: str,
+        label: str,
+        step: int,
+        ledger: dict[str, Any],
+        allowed_prefixes: list[str] | None,
+    ) -> tuple[str, bool]:
+        workspace = self.workspace
+        assert workspace is not None
+        src = workspace.resolve_safe_path(str(action_obj.get("path", "")), allowed_prefixes=allowed_prefixes)
+        rel = src.relative_to(workspace.project_root).as_posix()
+        if not src.is_file():
+            return json.dumps({"ok": False, "error": f"{rel} does not exist"}), False
+        if action == "delete_file":
+            src.unlink()
+            with self._lock:
+                ledger["files"].pop(rel, None)
+                ledger.setdefault("deleted", []).append(rel)
+            self._log(label, f"#{step} delete_file -> {rel}")
+            return json.dumps({"ok": True, "deleted": rel}), True
+        dest = workspace.resolve_safe_path(str(action_obj.get("to", "")), allowed_prefixes=allowed_prefixes)
+        dest_rel = dest.relative_to(workspace.project_root).as_posix()
+        if dest.exists():
+            return json.dumps({"ok": False, "error": f"{dest_rel} already exists"}), False
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        src.rename(dest)
+        with self._lock:
+            ledger["files"][dest_rel] = ledger["files"].pop(rel, 0) + 1
+        workspace.file_owners[dest_rel] = agent_id
+        self._log(label, f"#{step} rename_file -> {rel} -> {dest_rel}")
+        return json.dumps({"ok": True, "renamed": {"from": rel, "to": dest_rel},
+                           "note": "Update every import of the old path (edit_file)."}), True
 
     def _edit_file_action(
         self,
@@ -1625,7 +1792,7 @@ class MultiAgentOrchestrator:
         state = {"messages": ctx.integrator_messages, "ledger": ctx.integrator_ledger}
         fresh = [t for t in ctx.tasks if not t.get("integrated")]
         if not ctx.integrator_messages:
-            ctx.integrator_messages.append({"role": "user", "content": self._integrator_brief(workspace) + contract_note})
+            ctx.integrator_messages.append({"role": "user", "content": self._integrator_brief(workspace) + contract_note + self._frontend_note()})
         elif fresh:
             ctx.integrator_messages.append(
                 {
@@ -1633,7 +1800,7 @@ class MultiAgentOrchestrator:
                     "content": "The team completed additional work since your last pass:\n"
                     + self._task_report_lines(fresh)
                     + "\nRe-audit the affected integration points, re-run checks, relaunch if needed, then emit complete."
-                    + contract_note,
+                    + contract_note + self._frontend_note(),
                 }
             )
         ctx.integrator_ledger = state["ledger"]
@@ -1644,7 +1811,7 @@ class MultiAgentOrchestrator:
                 agent_id="integrator",
                 role="integrator",
                 label="Integrator",
-                system_prompt=build_integrator_prompt(self.settings.get("EDIT_MODE").lower()),
+                system_prompt=build_integrator_prompt(self.settings.get("EDIT_MODE").lower(), self._conventions_for(None)),
                 state=state,
                 allowed_prefixes=None,
                 terminal_actions={"complete"},
@@ -1680,6 +1847,181 @@ class MultiAgentOrchestrator:
                 task["integrated"] = True
         self._checkpoint(force=True)
         return True
+
+    # ==================================================================== frontend gate
+    def _owner_of(self, rel_path: str, prefer_scope: bool = False) -> dict[str, Any] | None:
+        """Task that owns a file: the last task that wrote it, else the most specific scope."""
+        ctx = self.context
+        assert ctx is not None
+        writer = None
+        if not prefer_scope:
+            for task in ctx.tasks:
+                if rel_path in (task.get("ledger") or {}).get("files", {}):
+                    writer = task
+            if writer is not None:
+                return writer
+        best, best_len = None, -1
+        for task in ctx.tasks:
+            for s in task.get("scope", []):
+                hit = rel_path.startswith(s) if s.endswith("/") else rel_path == s
+                if hit and len(s) > best_len:
+                    best, best_len = task, len(s)
+        return best
+
+    def _route_frontend_issues(self, issues: list[dict[str, Any]]) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
+        routed: dict[str, list[dict[str, Any]]] = {}
+        unrouted: list[dict[str, Any]] = []
+        for issue in issues:
+            owner = None
+            target = issue.get("target")
+            if issue["code"] == "missing-module" and target and self.workspace and not (self.workspace.project_root / target).exists():
+                owner = self._owner_of(target, prefer_scope=True)
+            if owner is None:
+                owner = self._owner_of(issue["path"])
+            if owner is not None and owner["status"] in TERMINAL_TASK_STATES and owner["status"] != "cancelled":
+                routed.setdefault(owner["id"], []).append(issue)
+            else:
+                unrouted.append(issue)
+        return routed, unrouted
+
+    def _frontend_build(self, apps: list[Path]) -> list[dict[str, Any]]:
+        """Real `npm install` (when package.json changed) + `npm run build`. Returns issues."""
+        import shutil
+
+        workspace = self.workspace
+        assert workspace is not None
+        if shutil.which("npm") is None:
+            self._log("FrontendGate", "npm not found - skipping the real build check (static checks still ran)")
+            return []
+        issues: list[dict[str, Any]] = []
+        for app in apps:
+            pkg = app / "package.json"
+            if not pkg.is_file():
+                continue
+            try:
+                scripts = json.loads(pkg.read_text(encoding="utf-8", errors="replace")).get("scripts", {})
+            except json.JSONDecodeError:
+                continue
+            rel_app = app.relative_to(workspace.project_root).as_posix() or "."
+            cd = f'cd "{rel_app}" && ' if rel_app != "." else ""
+            digest = hashlib.sha1(pkg.read_bytes()).hexdigest()
+            marker = app / "node_modules" / ".agents-pkg-hash"
+            if not marker.is_file() or marker.read_text(encoding="utf-8", errors="replace").strip() != digest:
+                self._log("FrontendGate", f"npm install in {rel_app}/ ...")
+                started = time.monotonic()
+                res = workspace.run_command(f"{cd}npm install --no-audit --no-fund --loglevel=error", timeout=900.0)
+                if self.metrics:
+                    self.metrics.record_command("frontend-gate", "npm install", time.monotonic() - started, int(res["exit_code"]))
+                if res["exit_code"] != 0:
+                    issues.append({"path": f"{rel_app}/package.json".lstrip("./"), "code": "npm-install-failed", "severity": "error",
+                                   "message": "npm install failed: " + _tail(f"{res['stdout']}\n{res['stderr']}", 1200)})
+                    continue
+                try:
+                    marker.parent.mkdir(parents=True, exist_ok=True)
+                    marker.write_text(digest, encoding="utf-8")
+                except OSError:
+                    pass
+            if "build" not in scripts:
+                continue
+            started = time.monotonic()
+            res = workspace.run_command(f"{cd}npm run build", timeout=600.0)
+            if self.metrics:
+                self.metrics.record_command("frontend-gate", "npm run build", time.monotonic() - started, int(res["exit_code"]))
+            if res["exit_code"] == 0:
+                self._log("FrontendGate", f"npm run build in {rel_app}/ passed")
+                continue
+            output = f"{res['stdout']}\n{res['stderr']}"
+            paths = paths_in_build_output(output, workspace.project_root)
+            message = "`npm run build` failed: " + _tail(output, 1500)
+            for path in paths[:5] or [f"{rel_app}/package.json".lstrip("./")]:
+                issues.append({"path": path, "code": "build-failed", "severity": "error", "message": message})
+        return issues
+
+    def _frontend_gate(self) -> None:
+        """After the build phase: auto-fix mechanical issues, send the rest to the owning
+        agents (bounded rounds), then verify with a real build before integration."""
+        ctx = self.context
+        if ctx is None or self.workspace is None or not self.settings.get_bool("FRONTEND_CHECKS"):
+            return
+        root = self.workspace.project_root
+        apps = find_frontend_apps(root)
+        if not apps:
+            return
+        self._banner("FRONTEND INTEGRITY GATE (automatic checks, no LLM)")
+        rounds = max(0, self.settings.get_int("FRONTEND_GATE_ROUNDS"))
+        report: dict[str, Any] = {"auto_fixed": [], "rounds": 0}
+        issues: list[dict[str, Any]] = []
+        for rnd in range(rounds + 1):
+            started = time.monotonic()
+            issues = check_frontend(root)
+            if self.settings.get_bool("FRONTEND_AUTOFIX") and any(i["code"] in AUTO_FIXABLE and i["severity"] == "error" or i["code"] == "css-not-imported" for i in issues):
+                fixes = auto_fix(root, issues)
+                for fix in fixes:
+                    self._log("FrontendGate", f"auto-fixed {fix['path']}: {fix['fix']}")
+                    if fix.get("renamed_from"):
+                        for task in ctx.tasks:
+                            files = (task.get("ledger") or {}).get("files", {})
+                            if fix["renamed_from"] in files:
+                                files[fix["path"]] = files.pop(fix["renamed_from"])
+                report["auto_fixed"].extend(fixes)
+                issues = check_frontend(root)
+            errors = [i for i in issues if i["severity"] == "error"]
+            if not errors and self.settings.get_bool("FRONTEND_BUILD_CHECK"):
+                errors = self._frontend_build(apps)
+                issues = issues + errors
+            if self.metrics:
+                self.metrics.record_command("frontend-gate", f"round {rnd}", time.monotonic() - started, 1 if errors else 0)
+            report["rounds"] = rnd
+            if not errors:
+                self._log("FrontendGate", "frontend structure, imports and build are consistent")
+                break
+            self._log("FrontendGate", f"{len(errors)} problem(s) found:\n{format_issues(errors, 12)}")
+            if rnd == rounds:
+                break
+            routed, unrouted = self._route_frontend_issues(errors)
+            if not routed:
+                break
+            with self._lock:
+                for tid, task_issues in routed.items():
+                    task = ctx.task(tid)
+                    if task is None:
+                        continue
+                    task["status"] = "pending"
+                    task["attempts"] = 0
+                    task.pop("integrated", None)
+                    task.setdefault("ledger", {})["fix_allowed"] = True
+                    task["ledger"]["autocheck_rounds"] = 0
+                    task["messages"].append({"role": "user", "content": (
+                        "FRONTEND INTEGRITY GATE (automatic checks of the whole frontend) found problems "
+                        "you must fix in files you own:\n" + format_issues(task_issues, 15)
+                        + "\nFix them (create missing files, align import/export names, use rename_file for "
+                        "wrong extensions), then complete again."
+                    )})
+            self._log("FrontendGate", f"sending fixes back to: {', '.join(sorted(routed))}")
+            self._run_build(only_ids=set(routed))
+            if self._jump is not None:
+                return
+        ctx.frontend_report = {
+            "auto_fixed": report["auto_fixed"],
+            "rounds": report["rounds"],
+            "remaining": [i for i in issues if i["severity"] == "error"],
+            "warnings": [i for i in issues if i["severity"] == "warning"],
+        }
+        self._checkpoint(force=True)
+
+    def _frontend_note(self) -> str:
+        ctx = self.context
+        if ctx is None or not ctx.frontend_report:
+            return ""
+        rep = ctx.frontend_report
+        parts = []
+        if rep.get("remaining"):
+            parts.append("Unresolved frontend errors (fix these first):\n" + format_issues(rep["remaining"], 20))
+        if rep.get("warnings"):
+            parts.append("Frontend warnings (review):\n" + format_issues(rep["warnings"], 10))
+        if rep.get("auto_fixed"):
+            parts.append(f"{len(rep['auto_fixed'])} mechanical issue(s) were auto-fixed already.")
+        return "\n\nAUTOMATIC FRONTEND GATE:\n" + "\n".join(parts) if parts else "\n\nAUTOMATIC FRONTEND GATE: passed."
 
     def _contract_report(self) -> str:
         ctx = self.context

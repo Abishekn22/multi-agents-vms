@@ -27,7 +27,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def settings(**values: str) -> Settings:
-    return Settings(env_file=None, environ={k: str(v) for k, v in values.items()})
+    base = {"FRONTEND_BUILD_CHECK": "false"}  # no npm/network inside unit tests
+    base.update({k: str(v) for k, v in values.items()})
+    return Settings(env_file=None, environ=base)
 
 
 def make_orch(client: ScriptedClient, tmp: str, cfg: Settings, **kw) -> tuple[MultiAgentOrchestrator, io.StringIO]:

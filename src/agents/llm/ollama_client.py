@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
 import urllib.error
 import urllib.request
 from collections import deque
@@ -50,12 +52,58 @@ class OllamaCancelledError(OllamaError):
     """Raised when a caller-supplied stop signal aborts an in-flight generation."""
 
 
+class OllamaStallError(OllamaError):
+    """Raised when a stream that had started producing tokens goes silent too long."""
+
+
 class OllamaRepetitionError(OllamaError):
     """Raised when Ollama enters a degenerative token/line repetition loop."""
 
     def __init__(self, message: str, partial_text: str = "") -> None:
         super().__init__(message)
         self.partial_text = partial_text
+
+
+def _set_socket_timeout(response: Any, seconds: float) -> None:
+    """Shorten the socket read timeout once tokens flow (CPython http.client internals)."""
+    try:
+        response.fp.raw._sock.settimeout(seconds)
+    except AttributeError:
+        pass
+
+
+class ConcurrencyGate:
+    """Per-model limit on in-flight LLM requests, adjustable at runtime (adaptive backoff).
+
+    Requests beyond the limit wait here - where no network timeout is ticking - instead of
+    piling up silently in Ollama's queue until the socket times out.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self.limit = max(1, int(limit))
+        self.inflight = 0
+        self._cond = threading.Condition()
+
+    def acquire(self, should_abort: Callable[[], bool] | None = None, poll: float = 0.2) -> float:
+        """Block until a slot is free; returns seconds waited. Raises OllamaCancelledError."""
+        started = time.monotonic()
+        with self._cond:
+            while self.inflight >= self.limit:
+                if should_abort is not None and should_abort():
+                    raise OllamaCancelledError("Cancelled while waiting for a model slot.")
+                self._cond.wait(timeout=poll)
+            self.inflight += 1
+        return time.monotonic() - started
+
+    def release(self) -> None:
+        with self._cond:
+            self.inflight = max(0, self.inflight - 1)
+            self._cond.notify_all()
+
+    def set_limit(self, limit: int) -> None:
+        with self._cond:
+            self.limit = max(1, int(limit))
+            self._cond.notify_all()
 
 
 def supported_kwargs(func: Callable[..., Any], **kwargs: Any) -> dict[str, Any]:
@@ -362,18 +410,25 @@ class OllamaClient:
         think: bool | None = None,
         keep_alive: Any = None,
         stats: dict[str, Any] | None = None,
+        first_token_timeout: float | None = None,
+        stream_timeout: float | None = None,
     ) -> Iterator[str]:
         """Stream assistant response text chunks from /api/chat with loop protection.
 
         ``should_stop`` is polled for every received chunk so a human stop/cancel takes
         effect mid-generation instead of waiting for the model to finish.
+
+        Two timeouts: Ollama sends nothing until the request has left its queue, the model
+        is loaded and the prompt is processed, so ``first_token_timeout`` must be long.
+        Once tokens flow, ``stream_timeout`` detects a genuinely stalled generation.
         """
+        wait_timeout = first_token_timeout if first_token_timeout is not None else _UNSET
         payload = self._build_chat_payload(
             model, messages, stream=True, options=options, response_format=response_format,
             think=think, keep_alive=keep_alive,
         )
         try:
-            response_cm = self._open("/api/chat", payload=payload)
+            response_cm = self._open("/api/chat", payload=payload, timeout=wait_timeout)
         except OllamaError as exc:
             if not self._downgrade_for(model, exc, payload):
                 raise
@@ -381,7 +436,8 @@ class OllamaClient:
                 model, messages, stream=True, options=options, response_format=response_format,
                 think=think, keep_alive=keep_alive,
             )
-            response_cm = self._open("/api/chat", payload=payload)
+            response_cm = self._open("/api/chat", payload=payload, timeout=wait_timeout)
+        first_line = True
         guard = (
             RepetitionGuard(max_chars=max_output_chars, inline_check=not response_format)
             if detect_repetition
@@ -390,6 +446,10 @@ class OllamaClient:
         try:
             with response_cm as response:
                 for raw_line in response:
+                    if first_line:
+                        first_line = False
+                        if stream_timeout is not None:
+                            _set_socket_timeout(response, stream_timeout)
                     if should_stop is not None and should_stop():
                         raise OllamaCancelledError(
                             "Generation cancelled by controller.",
@@ -421,6 +481,10 @@ class OllamaClient:
                         self._collect_stats(chunk, stats)
                         break
         except TimeoutError as exc:
+            if not first_line and stream_timeout is not None:
+                raise OllamaStallError(
+                    f"Ollama stopped streaming for {stream_timeout:g}s (generation stalled)."
+                ) from exc
             raise OllamaError(self._timeout_message(self.timeout)) from exc
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, TimeoutError):

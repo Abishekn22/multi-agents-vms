@@ -109,6 +109,50 @@ contract (frontend API client and pages, API tests written against the contract,
 NOT depend on the backend implementation tasks - they run in parallel with it.
 """
 
+FRONTEND_PLANNING_HINT = """
+### Frontend planning rules (React/Vite)
+- One task owns the app shell: frontend/index.html, src/main.jsx, src/App.jsx, global styles,
+  routing/layout. Component/feature tasks depend on it and own their own folders
+  (e.g. frontend/src/components/<Feature>/, frontend/src/lib/<feature>/).
+- Pure logic (calculation engines, validation, data shaping) goes in a task that also writes its
+  unit tests next to it (frontend/src/lib/**/*.test.js).
+- Frontend tests live inside frontend/src/ (never the root tests/ folder) so `npm test` finds them.
+- Each description must name the exact files, component names, export style and props it must
+  provide or consume, so parallel tasks agree on interfaces.
+"""
+
+REACT_VITE_CONVENTIONS = """
+### React + Vite project rules (MANDATORY - checked automatically after every task)
+- frontend/index.html stays in frontend/ (the Vite root) and loads
+  <script type="module" src="/src/main.jsx">. Never move it and never change Vite's `root`.
+- Any file containing JSX MUST use the .jsx extension (.tsx for TypeScript). Plain logic: .js.
+- src/main.jsx is the single entry: it imports the global CSS and renders <App /> from './App.jsx'.
+- Components: one per file, `export default function Name(props)`, imported as
+  `import Name from './Name.jsx'`. Hooks and utilities use named exports.
+- Import only files that exist or that your task creates. Read a teammate's file before importing
+  from it and use its exact export names. Every package you import must be in package.json.
+- Styling: {styling}
+- Keep business logic in pure functions under src/lib/ with Vitest tests beside them; components
+  render and call that logic. Every button/action in the spec must work, including edge cases
+  (e.g. invalid input, division by zero) with a visible error state.
+- Tests: frontend/src/**/*.test.jsx (Vitest + Testing Library, run by `npm test`).
+- To rename or remove a file use rename_file / delete_file (never leave stale duplicates).
+"""
+
+STYLING_TAILWIND = (
+    "Tailwind CSS is installed and configured (tailwind.config.js, postcss.config.js, @tailwind "
+    "directives in src/index.css). Use utility classes; do not add another CSS framework."
+)
+STYLING_PLAIN = (
+    "plain CSS - global styles in src/index.css, component styles in a CSS file imported by that "
+    "component. Do NOT use Tailwind classes or @tailwind directives (Tailwind is not installed)."
+)
+
+
+def react_vite_conventions(tailwind: bool) -> str:
+    return REACT_VITE_CONVENTIONS.replace("{styling}", STYLING_TAILWIND if tailwind else STYLING_PLAIN)
+
+
 PLANNER_SCAFFOLD_HINT = """
 ### Existing scaffold
 These starter files already exist and are runnable ({templates}): {files}.
@@ -152,10 +196,11 @@ launches the result after you. Build your task completely and to production qual
 {{"action": "write_files", "files": [{{"path": "...", "content": "<full file content>"}}], "summary": "..."}}{edit_action}
 {{"action": "read_file", "path": "..."}}
 {{"action": "list_files"}}
+{{"action": "rename_file", "path": "<old>", "to": "<new>"}}   {{"action": "delete_file", "path": "..."}}
 {{"action": "run_command", "command": "...", "summary": "..."}}
 {{"action": "share", "message": "<interface detail teammates need, e.g. exported names, routes, env vars>"}}
 {{"action": "complete_task", "files_created": ["..."], "interfaces": "<what dependents must know>", "notes": "<issues or follow-ups for the Integrator>"}}
-{single_turn}
+{single_turn}{conventions}
 {standards}
 """
 
@@ -219,6 +264,7 @@ def build_specialist_prompt(
     scope: list[str],
     edit_mode: str = "patch",
     single_turn: bool = True,
+    conventions: str = "",
 ) -> str:
     """Render the specialist system prompt for a dynamically spawned agent."""
     scope_text = ", ".join(f"`{s}`" for s in scope) if scope else "`the whole project`"
@@ -228,20 +274,28 @@ def build_specialist_prompt(
         scope=scope_text,
         edit_action=EDIT_ACTION_LINE if edit_mode == "patch" else "",
         single_turn=SINGLE_TURN_NOTE if single_turn else "",
+        conventions=conventions,
         standards=GLOBAL_ENGINEERING_STANDARDS,
     )
 
 
-def build_integrator_prompt(edit_mode: str = "patch") -> str:
-    """Integrator prompt, optionally advertising search/replace edits."""
+def build_integrator_prompt(edit_mode: str = "patch", conventions: str = "") -> str:
+    """Integrator prompt, optionally advertising search/replace edits and stack conventions."""
+    prompt = INTEGRATOR_PROMPT
+    file_ops = '{"action": "rename_file", "path": "<old>", "to": "<new>"}\n{"action": "delete_file", "path": "..."}\n'
+    marker_ops = '{"action": "run_command", "command": "...", "summary": "..."}\n{"action": "delegate"'
+    prompt = prompt.replace(marker_ops, file_ops + marker_ops, 1)
+    if conventions:
+        prompt = prompt.replace("### Constraints", conventions.strip() + "\n\n### Constraints", 1)
     if edit_mode != "patch":
-        return INTEGRATOR_PROMPT
+        return prompt
+    INTEGRATOR = prompt
     marker = '{"action": "run_command", "command": "...", "summary": "..."}\n{"action": "delegate"'
     addition = (
         '{"action": "edit_file", "path": "...", "edits": [{"search": "<exact existing text>", '
         '"replace": "<new text>"}]}   <- PREFER for fixes (much faster than rewriting files)\n'
     )
-    return INTEGRATOR_PROMPT.replace(marker, addition + marker, 1)
+    return INTEGRATOR.replace(marker, addition + marker, 1)
 
 
 # Backwards-compatible aliases for the previous fixed pipeline names.

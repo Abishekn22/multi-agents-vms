@@ -20,15 +20,24 @@ def _react_vite(app: str, api_url: str) -> dict[str, str]:
         "private": True,
         "version": "0.1.0",
         "type": "module",
-        "scripts": {"dev": "vite", "build": "vite build", "preview": "vite preview"},
+        "scripts": {"dev": "vite", "build": "vite build", "preview": "vite preview", "test": "vitest run"},
         "dependencies": {"react": "^18.3.1", "react-dom": "^18.3.1"},
-        "devDependencies": {"@vitejs/plugin-react": "^4.3.1", "vite": "^5.4.0"},
+        "devDependencies": {
+            "@testing-library/jest-dom": "^6.4.8",
+            "@testing-library/react": "^16.0.0",
+            "@vitejs/plugin-react": "^4.3.1",
+            "jsdom": "^24.1.1",
+            "vite": "^5.4.0",
+            "vitest": "^2.0.5",
+        },
     }
     return {
         "frontend/package.json": json.dumps(package, indent=2) + "\n",
         "frontend/vite.config.js": (
             "import { defineConfig } from 'vite';\nimport react from '@vitejs/plugin-react';\n\n"
-            "export default defineConfig({\n  plugins: [react()],\n  server: { port: 5173, host: true },\n});\n"
+            "// index.html lives in this folder (the Vite root); the entry is src/main.jsx.\n"
+            "export default defineConfig({\n  plugins: [react()],\n  server: { port: 5173, host: true },\n"
+            "  test: { environment: 'jsdom', globals: true, setupFiles: './src/setupTests.js' },\n});\n"
         ),
         "frontend/index.html": (
             "<!doctype html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n"
@@ -65,7 +74,30 @@ def _react_vite(app: str, api_url: str) -> dict[str, str]:
             "  delete: (path) => request(path, { method: 'DELETE' }),\n};\n"
         ),
         "frontend/.env.example": f"VITE_API_URL={api_url}\n",
+        "frontend/src/setupTests.js": "import '@testing-library/jest-dom/vitest';\n",
+        "frontend/src/App.test.jsx": (
+            "import { render, screen } from '@testing-library/react';\nimport App from './App.jsx';\n\n"
+            "describe('App', () => {\n  it('renders the application title', () => {\n    render(<App />);\n"
+            f"    expect(screen.getByRole('heading', {{ name: /{re.escape(app)}/i }})).toBeInTheDocument();\n"
+            "  });\n});\n"
+        ),
     }
+
+
+def _tailwind(files: dict[str, str]) -> dict[str, str]:
+    """Tailwind v3 setup on top of react-vite (config, PostCSS, directives, deps)."""
+    out = dict(files)
+    pkg = json.loads(out["frontend/package.json"])
+    pkg["devDependencies"].update({"autoprefixer": "^10.4.19", "postcss": "^8.4.41", "tailwindcss": "^3.4.10"})
+    pkg["devDependencies"] = dict(sorted(pkg["devDependencies"].items()))
+    out["frontend/package.json"] = json.dumps(pkg, indent=2) + "\n"
+    out["frontend/tailwind.config.js"] = (
+        "/** @type {import('tailwindcss').Config} */\nexport default {\n"
+        "  content: ['./index.html', './src/**/*.{js,jsx,ts,tsx}'],\n  theme: { extend: {} },\n  plugins: [],\n};\n"
+    )
+    out["frontend/postcss.config.js"] = "export default {\n  plugins: {\n    tailwindcss: {},\n    autoprefixer: {},\n  },\n};\n"
+    out["frontend/src/index.css"] = "@tailwind base;\n@tailwind components;\n@tailwind utilities;\n\n" + out["frontend/src/index.css"]
+    return out
 
 
 def _static_html(app: str) -> dict[str, str]:
@@ -140,7 +172,7 @@ def _express(app: str, origins: list[str]) -> dict[str, str]:
     }
 
 
-TEMPLATE_NAMES = ("react-vite", "static-html", "fastapi", "express")
+TEMPLATE_NAMES = ("react-vite", "tailwind", "static-html", "fastapi", "express")
 
 
 def detect_templates(spec: str, backend_required: bool) -> list[str]:
@@ -154,6 +186,8 @@ def detect_templates(spec: str, backend_required: bool) -> list[str]:
     other_front = re.search(r"\b(next\.?js|nuxt|angular|svelte|vue|remix|astro|flutter|react native)\b", stack)
     if re.search(r"\breact\b", stack) and not other_front:
         chosen.append("react-vite")
+        if re.search(r"\btailwind", stack):
+            chosen.append("tailwind")
     elif not other_front and not re.search(r"\breact\b", stack) and re.search(r"\b(html|vanilla|plain javascript|static)\b", stack):
         chosen.append("static-html")
     if backend_required:
@@ -171,6 +205,8 @@ def render_templates(names: list[str], app: str) -> dict[str, str]:
     for name in names:
         if name == "react-vite":
             files.update(_react_vite(app, api_url))
+        elif name == "tailwind" and "frontend/package.json" in files:
+            files = _tailwind(files)
         elif name == "static-html":
             files.update(_static_html(app))
         elif name == "fastapi":

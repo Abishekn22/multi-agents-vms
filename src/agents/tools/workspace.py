@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 
-DEFAULT_PROJECTS_ROOT = Path("Projects")
+DEFAULT_PROJECTS_ROOT = Path(__file__).resolve().parents[3] / "Projects"
 IGNORED_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache", "dist", "build"}
 
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")

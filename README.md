@@ -103,6 +103,36 @@ agent uses the model you pick at startup (previous behaviour).
 | Contract-first planning | `SCHEDULING_CONTRACT_FIRST=true` | frontend/tests run in parallel with backend |
 | Metrics | `METRICS=true` | per-agent time, tokens, tokens/s -> `data/runs/<run_id>.metrics.json`, `/metrics` |
 
+### Frontend integrity gate (React/Vite)
+
+After the build phase, before integration, the orchestrator checks the whole frontend without an LLM:
+`index.html` inside the Vite root with a valid entry script, every import resolves (including
+letter-case mismatches that only break on Linux), named/default imports match the target's exports,
+JSX only in `.jsx/.tsx`, imported packages listed in `package.json`, Tailwind directives backed by
+a real Tailwind/PostCSS setup, stylesheets actually imported, frontend tests inside `frontend/src/`.
+
+1. **Auto-fix** (`FRONTEND_AUTOFIX`): moves a misplaced `index.html`, renames `.js`->`.jsx` and
+   updates imports, imports unreferenced stylesheets, adds missing Tailwind config/dependencies.
+2. **Route back** (`FRONTEND_GATE_ROUNDS`): remaining errors go to the agent that owns the file
+   (or should have created it), which fixes them; independent fixes run in parallel.
+3. **Real build** (`FRONTEND_BUILD_CHECK`): `npm install` (only when package.json changed) and
+   `npm run build`; build errors are routed the same way. Leftovers go to the Integrator.
+
+Each frontend agent also gets the checks for its own files before it may finish, plus explicit
+React/Vite conventions in its prompt; the React starter includes Vitest (`npm test`) and, when the
+spec asks for Tailwind, a complete Tailwind setup.
+
+### Timeouts and overload
+
+Ollama sends nothing while a request waits in its queue, loads the model and reads the prompt, so
+agents wait up to `LLM_FIRST_TOKEN_TIMEOUT` (1800s) for the first token and only treat
+`LLM_STREAM_TIMEOUT` (300s) of silence *after* tokens started as a stall. `LLM_MAX_INFLIGHT` caps
+concurrent requests per model (auto = `OLLAMA_NUM_PARALLEL`); on a timeout the cap is halved
+automatically (`LLM_ADAPTIVE_CONCURRENCY`) so queued agents wait their turn instead of timing out.
+
+Runs (`data/runs`) and generated projects (`Projects/`) are stored in this project folder no matter
+which directory you start from (override with `RUNS_DIR` / `PROJECTS_DIR`).
+
 Startup checks warn when a configured model is not pulled, and when a loaded model spills to
 CPU. Server-side Ollama settings (`OLLAMA_NUM_PARALLEL`, `OLLAMA_FLASH_ATTENTION`,
 `OLLAMA_KV_CACHE_TYPE`, `OLLAMA_MAX_LOADED_MODELS`) are documented at the end of `.env.example`.
@@ -132,7 +162,8 @@ src/agents/
   prompts/               System prompts (IncepteoAI, Planner, Specialist, Integrator)
   tools/workspace.py     Sandboxed file/command tools, scope isolation
   tools/checks.py        Syntax checks and frontend/backend/spec contract check (no LLM)
-  tools/templates.py     Scaffold templates (react-vite, static-html, fastapi, express)
+  tools/templates.py     Scaffold templates (react-vite + Vitest, tailwind, static-html, fastapi, express)
+  tools/frontend_checks.py  Frontend integrity checks + safe auto-fixes (no LLM)
   observability/         Checkpoints (data/runs/<run_id>.json), metrics, migration
 ```
 

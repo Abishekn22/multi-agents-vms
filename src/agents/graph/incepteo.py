@@ -142,6 +142,8 @@ class IncepteoAI:
         self.think: bool | None = None
         self.keep_alive: Any = None
         self.extra_options: dict[str, Any] = {}
+        self.first_token_timeout: float | None = None
+        self.stream_timeout: float | None = None
         self.on_metrics: Callable[[str, float, dict[str, Any], int], None] | None = None
 
     # ----- generation helpers -------------------------------------------------------
@@ -158,7 +160,8 @@ class IncepteoAI:
         options = dict(self.options or {})
         options.update(self.extra_options)
         extra = supported_kwargs(
-            self.client.chat_stream, think=self.think, keep_alive=self.keep_alive, stats=stats
+            self.client.chat_stream, think=self.think, keep_alive=self.keep_alive, stats=stats,
+            first_token_timeout=self.first_token_timeout, stream_timeout=self.stream_timeout,
         )
         started = time.monotonic()
         try:

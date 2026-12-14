@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any
 
 
-DEFAULT_RUNS_DIR = Path("data") / "runs"
+# Anchored to the project folder (not the current directory) so runs are always found.
+PROJECT_HOME = Path(__file__).resolve().parents[3]
+DEFAULT_RUNS_DIR = PROJECT_HOME / "data" / "runs"
 
 
 def utc_now_iso() -> str:
@@ -87,6 +89,7 @@ class ProjectContext:
     plan_version: int = 0
     blackboard: list[dict[str, Any]] = field(default_factory=list)
     scaffold: dict[str, Any] = field(default_factory=dict)
+    frontend_report: dict[str, Any] = field(default_factory=dict)
     # Integrator (QA, integration and live delivery)
     integrator_messages: list[dict[str, str]] = field(default_factory=list)
     integrator_ledger: dict[str, Any] = field(default_factory=dict)
