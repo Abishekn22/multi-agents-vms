@@ -6,7 +6,8 @@ from pathlib import Path
 
 from src.agents.prompts.agents import (
     AGENT_01_PROMPT,
-    AGENT_02_PROMPT,
+    AGENT_02A_PROMPT,
+    AGENT_02B_PROMPT,
     AGENT_03_PROMPT,
 )
 
@@ -18,7 +19,8 @@ DEFAULT_PROMPT_NAME = "agent_01"
 # Any .txt or .md files placed in src/agents/prompts/ are also auto-discovered by stem name.
 SYSTEM_PROMPTS: dict[str, str] = {
     "agent_01": AGENT_01_PROMPT,
-    "agent_02": AGENT_02_PROMPT,
+    "agent_02a": AGENT_02A_PROMPT,
+    "agent_02b": AGENT_02B_PROMPT,
     "agent_03": AGENT_03_PROMPT,
     "default": (
         "You are a helpful, concise, and accurate AI assistant."

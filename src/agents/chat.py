@@ -282,7 +282,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser."""
     parser = argparse.ArgumentParser(
         description=(
-            "Three-agent autonomous software development system (team mode) "
+            "Multi-agent parallel software delivery system (team mode) "
             "or direct Ollama prompt chat (chat mode)."
         )
     )
@@ -291,7 +291,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["team", "chat"],
         default="team",
         help=(
-            "'team' runs the 3-agent orchestrator (Agent 01 -> 02 -> Approval -> 03); "
+            "'team' runs Stage 1 (Agent 01) -> Approval -> Stage 2 Parallel (02A+02B) -> Stage 3 (Agent 03); "
             "'chat' starts a direct single-prompt chat. Default: team."
         ),
     )
@@ -454,7 +454,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             idea = args.idea
             if not idea:
-                print("Three-Agent Autonomous Software Development System")
+                print("Multi-Agent Parallel Software Delivery System")
                 idea = input("Describe the application or website you want to build:\n> ").strip()
             if not idea:
                 print("Error: Application requirements prompt cannot be empty.", file=sys.stderr)

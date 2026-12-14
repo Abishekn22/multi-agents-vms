@@ -169,11 +169,13 @@ class TestOllamaClient(unittest.TestCase):
 
 class TestSystemPromptResolution(unittest.TestCase):
     def test_hardcoded_three_agent_prompts_exist(self) -> None:
-        for key in ("agent_01", "agent_02", "agent_03", "default"):
+        for key in ("agent_01", "agent_02a", "agent_02b", "agent_03", "default"):
             self.assertIn(key, SYSTEM_PROMPTS)
         self.assertIn("GLOBAL ENGINEERING STANDARDS", SYSTEM_PROMPTS["agent_01"])
-        self.assertIn("CRITICAL APPROVAL GATE", SYSTEM_PROMPTS["agent_02"])
-        self.assertIn("Projects/<Application_Name>/", SYSTEM_PROMPTS["agent_03"])
+        self.assertIn("BACKEND_REQUIRED", SYSTEM_PROMPTS["agent_01"])
+        self.assertIn("complete_worker", SYSTEM_PROMPTS["agent_02a"])
+        self.assertIn("activated", SYSTEM_PROMPTS["agent_02b"])
+        self.assertIn("RUNNING_LIVE", SYSTEM_PROMPTS["agent_03"])
 
     def test_default_hardcoded_prompt_resolves_directly(self) -> None:
         label, text = resolve_system_prompt()
@@ -181,9 +183,9 @@ class TestSystemPromptResolution(unittest.TestCase):
         self.assertEqual(text, SYSTEM_PROMPTS[DEFAULT_PROMPT_NAME])
 
     def test_named_hardcoded_prompt(self) -> None:
-        label, text = resolve_system_prompt(prompt_name="agent_02")
-        self.assertEqual(label, "agent_02")
-        self.assertEqual(text, SYSTEM_PROMPTS["agent_02"])
+        label, text = resolve_system_prompt(prompt_name="agent_02a")
+        self.assertEqual(label, "agent_02a")
+        self.assertEqual(text, SYSTEM_PROMPTS["agent_02a"])
 
     def test_unknown_prompt_raises_value_error(self) -> None:
         with self.assertRaises(ValueError):

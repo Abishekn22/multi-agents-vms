@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -30,6 +31,7 @@ class WorkflowPhase(str, Enum):
     DEVELOPMENT_BLUEPRINT = "DEVELOPMENT_BLUEPRINT"
     USER_APPROVAL_GATE = "USER_APPROVAL_GATE"
     AGENT_02_REVISES_PLAN = "AGENT_02_REVISES_PLAN"
+    STAGE_2_PARALLEL_BUILD = "STAGE_2_PARALLEL_BUILD"
     AGENT_03_DEVELOPMENT = "AGENT_03_DEVELOPMENT"
     FINAL_VALIDATION = "FINAL_VALIDATION"
     PROJECT_STORAGE = "PROJECT_STORAGE"
@@ -48,11 +50,15 @@ class ProjectContext:
     phase: WorkflowPhase = WorkflowPhase.USER_PROMPT
     clarifications: list[dict[str, str]] = field(default_factory=list)
     requirements_spec: str = ""
+    backend_required: bool | None = None
     development_blueprint: str = ""
     blueprint_revisions: list[str] = field(default_factory=list)
     blueprint_approved: bool = False
     application_name: str = ""
     project_path: str = ""
+    agent_02a_messages: list[dict[str, str]] = field(default_factory=list)
+    agent_02b_messages: list[dict[str, str]] = field(default_factory=list)
+    worker_results: dict[str, Any] = field(default_factory=dict)
     agent_03_messages: list[dict[str, str]] = field(default_factory=list)
     completed_tasks: list[str] = field(default_factory=list)
     pending_tasks: list[str] = field(default_factory=list)
@@ -88,26 +94,26 @@ class ProjectContext:
 
 
 class RunStore:
-    """Persists and loads ProjectContext checkpoints in JSON files."""
+    """Persists and loads ProjectContext checkpoints in JSON files (thread-safe)."""
 
     def __init__(self, runs_dir: Path = DEFAULT_RUNS_DIR) -> None:
         self.runs_dir = Path(runs_dir)
+        self._lock = threading.RLock()
 
     def path_for(self, run_id: str) -> Path:
         safe_id = Path(run_id).name
         return self.runs_dir / f"{safe_id}.json"
 
     def save(self, context: ProjectContext) -> Path:
-        self.runs_dir.mkdir(parents=True, exist_ok=True)
-        context.updated_at = utc_now_iso()
-        target = self.path_for(context.run_id)
-        tmp = target.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps(context.to_dict(), indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        tmp.replace(target)
-        return target
+        with self._lock:
+            self.runs_dir.mkdir(parents=True, exist_ok=True)
+            context.updated_at = utc_now_iso()
+            target = self.path_for(context.run_id)
+            tmp = target.with_name(f".{target.stem}.{uuid.uuid4().hex}.tmp")
+            payload = json.dumps(context.to_dict(), indent=2, ensure_ascii=False)
+            tmp.write_text(payload, encoding="utf-8")
+            tmp.replace(target)
+            return target
 
     def load(self, run_id: str) -> ProjectContext:
         target = self.path_for(run_id)
@@ -143,6 +149,7 @@ class ExecutionTracker:
     def __init__(self, context: ProjectContext, store: RunStore) -> None:
         self.context = context
         self.store = store
+        self._lock = threading.RLock()
 
     def record_event(
         self,
@@ -151,56 +158,62 @@ class ExecutionTracker:
         status: str = "ok",
         details: str = "",
     ) -> None:
-        self.context.execution_history.append(
-            {
-                "timestamp": utc_now_iso(),
-                "phase": self.context.phase.value,
-                "agent": agent,
-                "event": event,
-                "status": status,
-                "details": details,
-            }
-        )
-        self.store.save(self.context)
+        with self._lock:
+            self.context.execution_history.append(
+                {
+                    "timestamp": utc_now_iso(),
+                    "phase": self.context.phase.value,
+                    "agent": agent,
+                    "event": event,
+                    "status": status,
+                    "details": details,
+                }
+            )
+            self.store.save(self.context)
 
     def transition(self, next_phase: WorkflowPhase, agent: str, reason: str = "") -> None:
-        prev = self.context.phase
-        self.context.phase = next_phase
-        self.record_event(
-            agent=agent,
-            event=f"transition:{prev.value}->{next_phase.value}",
-            status="ok",
-            details=reason,
-        )
+        with self._lock:
+            prev = self.context.phase
+            self.context.phase = next_phase
+            self.record_event(
+                agent=agent,
+                event=f"transition:{prev.value}->{next_phase.value}",
+                status="ok",
+                details=reason,
+            )
 
     def add_completed_task(self, task: str) -> None:
-        if task in self.context.pending_tasks:
-            self.context.pending_tasks.remove(task)
-        if task and task not in self.context.completed_tasks:
-            self.context.completed_tasks.append(task)
-        self.store.save(self.context)
+        with self._lock:
+            if task in self.context.pending_tasks:
+                self.context.pending_tasks.remove(task)
+            if task and task not in self.context.completed_tasks:
+                self.context.completed_tasks.append(task)
+            self.store.save(self.context)
 
     def add_failed_task(self, task: str, reason: str = "") -> None:
-        if task and task not in self.context.failed_tasks:
-            self.context.failed_tasks.append(task)
-        if reason and reason not in self.context.known_bugs:
-            self.context.known_bugs.append(reason)
-        self.store.save(self.context)
+        with self._lock:
+            if task and task not in self.context.failed_tasks:
+                self.context.failed_tasks.append(task)
+            if reason and reason not in self.context.known_bugs:
+                self.context.known_bugs.append(reason)
+            self.store.save(self.context)
 
     def record_test_result(self, command: str, exit_code: int, output: str) -> None:
-        self.context.test_results.append(
-            {
-                "timestamp": utc_now_iso(),
-                "command": command,
-                "exit_code": exit_code,
-                "passed": exit_code == 0,
-                "output": output[-2000:],
-            }
-        )
-        self.store.save(self.context)
+        with self._lock:
+            self.context.test_results.append(
+                {
+                    "timestamp": utc_now_iso(),
+                    "command": command,
+                    "exit_code": exit_code,
+                    "passed": exit_code == 0,
+                    "output": output[-2000:],
+                }
+            )
+            self.store.save(self.context)
 
     def record_blocker(self, blocker: str) -> None:
-        if blocker and blocker not in self.context.technical_blockers:
-            self.context.technical_blockers.append(blocker)
-        self.store.save(self.context)
+        with self._lock:
+            if blocker and blocker not in self.context.technical_blockers:
+                self.context.technical_blockers.append(blocker)
+            self.store.save(self.context)
 

@@ -2,7 +2,8 @@
 
 from src.agents.prompts.agents import (
     AGENT_01_PROMPT,
-    AGENT_02_PROMPT,
+    AGENT_02A_PROMPT,
+    AGENT_02B_PROMPT,
     AGENT_03_PROMPT,
 )
 from src.agents.prompts.standards import GLOBAL_ENGINEERING_STANDARDS
@@ -17,7 +18,8 @@ from src.agents.prompts.system import (
 
 __all__ = [
     "AGENT_01_PROMPT",
-    "AGENT_02_PROMPT",
+    "AGENT_02A_PROMPT",
+    "AGENT_02B_PROMPT",
     "AGENT_03_PROMPT",
     "DEFAULT_PROMPT_NAME",
     "DEFAULT_SYSTEM_PROMPT",
