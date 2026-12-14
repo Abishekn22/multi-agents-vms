@@ -1,4 +1,14 @@
-"""Parallel multi-agent orchestrator with Stage 1 contract, Stage 2 parallel build, and Stage 3 live QA."""
+"""Continuous, autonomous multi-agent orchestrator with dynamic agent spawning.
+
+Flow (no approval gate, runs end-to-end):
+
+    IncepteoAI (spec) -> Planner (task DAG) -> BUILD (N specialist agents, parallel where
+    independent, linear where dependent) -> Integrator (assemble, test, launch) -> DONE
+
+A human can steer at any moment without stopping the flow (see ``control.py``):
+pause/resume/stop, change requirements, send instructions to a specific agent, restart a
+task or phase from its checkpoint, or spawn an extra specialist.
+"""
 
 from __future__ import annotations
 
@@ -7,11 +17,29 @@ import json
 import re
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
+from src.agents.graph.control import RunController, RunStopped, TaskCancelled
+from src.agents.graph.incepteo import (
+    INCEPTEO_NAME,
+    IncepteoAI,
+    append_requirement_update,
+    contains_forbidden_code,
+    extract_application_name,
+    extract_backend_required,
+    strip_forbidden_code_blocks,
+)
+from src.agents.graph.planning import (
+    dependents_of,
+    extract_json_object,
+    fallback_plan,
+    validate_plan,
+)
 from src.agents.llm.ollama_client import (
+    OllamaCancelledError,
     OllamaClient,
     OllamaError,
     OllamaRepetitionError,
@@ -19,258 +47,142 @@ from src.agents.llm.ollama_client import (
 )
 from src.agents.observability.tracker import (
     DEFAULT_RUNS_DIR,
+    TERMINAL_TASK_STATES,
     ExecutionTracker,
     ProjectContext,
     RunStore,
     WorkflowPhase,
+    parse_phase,
 )
 from src.agents.prompts.agents import (
-    AGENT_01_PROMPT,
-    AGENT_02A_PROMPT,
-    AGENT_02B_PROMPT,
-    AGENT_03_PROMPT,
+    INTEGRATOR_PROMPT,
+    PLANNER_DELTA_PROMPT,
+    PLANNER_PROMPT,
+    build_specialist_prompt,
 )
 from src.agents.tools.workspace import (
     DEFAULT_PROJECTS_ROOT,
     ProjectWorkspace,
+    looks_like_server_command,
     prepare_project_directory,
-    sanitize_app_name,
 )
+
+__all__ = [
+    "ALLOWED_TRANSITIONS",
+    "JsonCompletionTracker",
+    "MultiAgentOrchestrator",
+    "WorkflowViolationError",
+    "contains_forbidden_code",
+    "extract_application_name",
+    "extract_backend_required",
+    "extract_json_action",
+    "format_delivery_report",
+    "strip_forbidden_code_blocks",
+    "validate_handoff",
+    "validate_transition",
+]
 
 
 class WorkflowViolationError(RuntimeError):
     """Raised when an unauthorized phase transition or handoff is attempted."""
 
 
+class _PhaseJump(Exception):
+    """Internal: a human restart/requirement change moved the run to another phase."""
+
+
+P = WorkflowPhase
+_RECOVERABLE = {P.INCEPTION, P.PLANNING, P.BUILD, P.INTEGRATION}
+
 ALLOWED_TRANSITIONS: dict[WorkflowPhase, set[WorkflowPhase]] = {
-    WorkflowPhase.USER_PROMPT: {WorkflowPhase.AGENT_01_REQUIREMENTS},
-    WorkflowPhase.AGENT_01_REQUIREMENTS: {
-        WorkflowPhase.AGENT_01_CLARIFICATION,
-        WorkflowPhase.REQUIREMENTS_SPEC,
-        WorkflowPhase.FAILED,
-    },
-    WorkflowPhase.AGENT_01_CLARIFICATION: {
-        WorkflowPhase.AGENT_01_REQUIREMENTS,
-        WorkflowPhase.FAILED,
-    },
-    WorkflowPhase.REQUIREMENTS_SPEC: {
-        WorkflowPhase.AGENT_01_REQUIREMENTS,
-        WorkflowPhase.USER_APPROVAL_GATE,
-        WorkflowPhase.AGENT_02_PLANNING,
-    },
-    WorkflowPhase.AGENT_02_PLANNING: {
-        WorkflowPhase.DEVELOPMENT_BLUEPRINT,
-        WorkflowPhase.FAILED,
-    },
-    WorkflowPhase.DEVELOPMENT_BLUEPRINT: {WorkflowPhase.USER_APPROVAL_GATE},
-    WorkflowPhase.USER_APPROVAL_GATE: {
-        WorkflowPhase.AGENT_01_REQUIREMENTS,
-        WorkflowPhase.AGENT_02_REVISES_PLAN,
-        WorkflowPhase.STAGE_2_PARALLEL_BUILD,
-        WorkflowPhase.AGENT_03_DEVELOPMENT,
-    },
-    WorkflowPhase.AGENT_02_REVISES_PLAN: {
-        WorkflowPhase.DEVELOPMENT_BLUEPRINT,
-        WorkflowPhase.FAILED,
-    },
-    WorkflowPhase.STAGE_2_PARALLEL_BUILD: {
-        WorkflowPhase.AGENT_03_DEVELOPMENT,
-        WorkflowPhase.FAILED,
-    },
-    WorkflowPhase.AGENT_03_DEVELOPMENT: {
-        WorkflowPhase.FINAL_VALIDATION,
-        WorkflowPhase.FAILED,
-    },
-    WorkflowPhase.FINAL_VALIDATION: {
-        WorkflowPhase.PROJECT_STORAGE,
-        WorkflowPhase.AGENT_03_DEVELOPMENT,
-        WorkflowPhase.FAILED,
-    },
-    WorkflowPhase.PROJECT_STORAGE: {WorkflowPhase.FINAL_DELIVERY_REPORT},
-    WorkflowPhase.FINAL_DELIVERY_REPORT: {WorkflowPhase.COMPLETED},
-    WorkflowPhase.COMPLETED: set(),
-    WorkflowPhase.FAILED: {
-        WorkflowPhase.AGENT_01_REQUIREMENTS,
-        WorkflowPhase.AGENT_01_CLARIFICATION,
-        WorkflowPhase.AGENT_02_PLANNING,
-        WorkflowPhase.AGENT_02_REVISES_PLAN,
-        WorkflowPhase.USER_APPROVAL_GATE,
-        WorkflowPhase.STAGE_2_PARALLEL_BUILD,
-        WorkflowPhase.AGENT_03_DEVELOPMENT,
-        WorkflowPhase.FINAL_VALIDATION,
-    },
+    P.USER_PROMPT: {P.INCEPTION, P.STOPPED},
+    P.INCEPTION: {P.PLANNING, P.INCEPTION, P.STOPPED, P.FAILED},
+    P.PLANNING: {P.BUILD, P.INCEPTION, P.PLANNING, P.STOPPED, P.FAILED},
+    P.BUILD: {P.INTEGRATION, P.BUILD, P.PLANNING, P.INCEPTION, P.STOPPED, P.FAILED},
+    P.INTEGRATION: {P.COMPLETED, P.BUILD, P.PLANNING, P.INCEPTION, P.INTEGRATION, P.STOPPED, P.FAILED},
+    P.COMPLETED: {P.BUILD, P.PLANNING, P.INCEPTION, P.INTEGRATION},
+    P.STOPPED: _RECOVERABLE | {P.STOPPED},
+    P.FAILED: _RECOVERABLE | {P.FAILED},
 }
-
-
-def _infer_resume_phase(context: ProjectContext) -> WorkflowPhase:
-    """Infer the active workflow phase to recover into when resuming a FAILED run."""
-    for entry in reversed(context.execution_history):
-        event = str(entry.get("event", ""))
-        if event.startswith("transition:") and event.endswith("->FAILED"):
-            source_name = event[len("transition:") : -len("->FAILED")]
-            try:
-                candidate = WorkflowPhase(source_name)
-                if candidate != WorkflowPhase.FAILED:
-                    return candidate
-            except ValueError:
-                pass
-    if context.blueprint_approved and context.worker_results:
-        return WorkflowPhase.AGENT_03_DEVELOPMENT
-    if context.blueprint_approved and (
-        context.requirements_spec.strip() or context.development_blueprint.strip()
-    ):
-        return WorkflowPhase.STAGE_2_PARALLEL_BUILD
-    if context.requirements_spec.strip():
-        return WorkflowPhase.USER_APPROVAL_GATE
-    return WorkflowPhase.AGENT_01_REQUIREMENTS
 
 
 def validate_transition(current: WorkflowPhase, target: WorkflowPhase) -> None:
     """Ensure only authorized workflow transitions occur."""
-    allowed = ALLOWED_TRANSITIONS.get(current, set())
-    if target not in allowed:
+    if target not in ALLOWED_TRANSITIONS.get(current, set()):
         raise WorkflowViolationError(
             f"Unauthorized transition from {current.value} to {target.value}."
         )
 
 
 def validate_handoff(target: WorkflowPhase, context: ProjectContext) -> None:
-    """Validate deliverable prerequisites before handing off to the next stage."""
-    if target == WorkflowPhase.AGENT_02_PLANNING and not context.requirements_spec.strip():
-        raise WorkflowViolationError(
-            "Cannot hand off without a non-empty Architecture & Contract Specification."
-        )
-    if target in {WorkflowPhase.STAGE_2_PARALLEL_BUILD, WorkflowPhase.AGENT_03_DEVELOPMENT}:
-        if not context.blueprint_approved:
-            raise WorkflowViolationError(
-                "Cannot start implementation: Architecture & Contract has not been approved by the user."
-            )
-        spec = context.development_blueprint.strip() or context.requirements_spec.strip()
-        if not spec:
-            raise WorkflowViolationError(
-                "Cannot start implementation without a finalized Architecture & Contract Specification."
-            )
-    if target == WorkflowPhase.FINAL_DELIVERY_REPORT:
-        if not context.project_path or context.final_report is None:
-            raise WorkflowViolationError(
-                "Cannot issue Final Delivery Report without project path and report data."
-            )
-
-
-CODE_BLOCK_RE = re.compile(r"```([^\n`]*)\n(.*?)```", flags=re.DOTALL)
-ALLOWED_BLUEPRINT_FENCE_LANGS = {
-    "mermaid",
-    "text",
-    "plaintext",
-    "txt",
-    "ascii",
-    "tree",
-    "json",
-    "yaml",
-    "yml",
-    "http",
-    "markdown",
-    "md",
-}
-CODE_SYNTAX_RE = re.compile(
-    r"(?im)^(?:\s*(?:def\s+\w+\s*\(|async\s+def\s+\w+\s*\(|class\s+\w+[:(]|import\s+\w+|from\s+[\w.]+\s+import\s+|function\s+\w+\s*\(|(?:const|let|var)\s+\w+\s*=|export\s+(?:default|function|class|const)\b|<!DOCTYPE\s+html|<html\b|<script\b|CREATE\s+TABLE\b))"
-)
-
-
-def _is_forbidden_fence(lang: str, body: str, allow_diagrams: bool) -> bool:
-    if not allow_diagrams:
-        return True
-    normalized = lang.strip().lower()
-    if normalized in ALLOWED_BLUEPRINT_FENCE_LANGS:
-        return bool(CODE_SYNTAX_RE.search(body))
-    if normalized:
-        return True
-    return bool(CODE_SYNTAX_RE.search(body))
-
-
-def contains_forbidden_code(text: str, allow_diagrams: bool = False) -> bool:
-    """Return True if text contains implementation code prohibited for Agent 01."""
-    for match in CODE_BLOCK_RE.finditer(text):
-        if _is_forbidden_fence(match.group(1), match.group(2), allow_diagrams):
-            return True
-    cleaned = CODE_BLOCK_RE.sub("", text)
-    return bool(CODE_SYNTAX_RE.search(cleaned))
-
-
-def strip_forbidden_code_blocks(text: str, allow_diagrams: bool = False) -> str:
-    """Remove any forbidden code blocks or raw code lines as a final safety net."""
-    notice = "[Code omitted: only build agents write implementation code after approval.]"
-
-    def _replace(match: re.Match[str]) -> str:
-        if _is_forbidden_fence(match.group(1), match.group(2), allow_diagrams):
-            return notice
-        return match.group(0)
-
-    result = CODE_BLOCK_RE.sub(_replace, text)
-    filtered_lines = [
-        line for line in result.splitlines() if not CODE_SYNTAX_RE.match(line)
-    ]
-    return "\n".join(filtered_lines).strip()
-
-
-BACKEND_FLAG_RE = re.compile(
-    r"(?i)\bBACKEND_REQUIRED\b\s*[:=]\s*\**\s*(YES|NO)\b"
-)
-
-
-def extract_backend_required(spec_text: str) -> bool:
-    """Parse Agent 01's BACKEND_REQUIRED routing flag (defaults to True if omitted)."""
-    match = BACKEND_FLAG_RE.search(spec_text)
-    if match:
-        return match.group(1).upper() == "YES"
-    return True
-
-
-def _resolve_backend_required(ctx: ProjectContext) -> bool:
-    if ctx.backend_required is not None:
-        return ctx.backend_required
-    return extract_backend_required(ctx.requirements_spec)
-
-
-def extract_application_name(spec_text: str, fallback: str = "Generated_App") -> str:
-    """Extract and sanitize the Application Name from Agent 01's specification."""
-    match = re.search(
-        r"(?im)^(?:[-*\d.\s#]+)?\**(?:suggested\s+)?(?:application|project)\s+name\**\s*:\s*\**([^\n*,|]+)",
-        spec_text,
-    )
-    if match:
-        return sanitize_app_name(match.group(1))
-    return sanitize_app_name(fallback)
+    """Validate deliverable prerequisites before handing off to the next phase."""
+    if target in {P.PLANNING, P.BUILD} and not context.requirements_spec.strip():
+        raise WorkflowViolationError("Cannot plan or build without a specification.")
+    if target == P.BUILD and not context.tasks:
+        raise WorkflowViolationError("Cannot build without a task plan.")
+    if target == P.INTEGRATION and not context.project_path:
+        raise WorkflowViolationError("Cannot integrate without a project directory.")
+    if target == P.COMPLETED and context.final_report is None:
+        raise WorkflowViolationError("Cannot complete without a delivery report.")
 
 
 def extract_json_action(raw_text: str) -> dict[str, Any]:
-    """Parse the first valid JSON tool action object from build/QA agent output."""
-    text = raw_text.strip()
-    decoder = json.JSONDecoder()
-    idx = 0
-    last_error: Exception | None = None
-    while idx < len(text):
-        start = text.find("{", idx)
-        if start == -1:
-            break
-        try:
-            parsed, _ = decoder.raw_decode(text, start)
-            if isinstance(parsed, dict) and "action" in parsed:
-                return parsed
-            last_error = ValueError(
-                "JSON response must be an object containing an 'action' field."
-            )
-        except json.JSONDecodeError as exc:
-            last_error = exc
-        idx = start + 1
-    if last_error is not None:
-        raise last_error
-    raise ValueError("JSON response must be an object containing an 'action' field.")
+    """Parse the first JSON tool action from an agent reply."""
+    try:
+        obj = extract_json_object(raw_text, required_key="action")
+    except ValueError:
+        obj = extract_json_object(raw_text)
+        if isinstance(obj.get("files"), list):
+            obj["action"] = "write_files"
+        elif "command" in obj:
+            obj["action"] = "run_command"
+        else:
+            raise ValueError("JSON response must be an object containing an 'action' field.")
+    return obj
+
+
+class JsonCompletionTracker:
+    """Detects when a streamed JSON object is complete so generation can stop early.
+
+    With Ollama's JSON mode some models keep emitting whitespace after the closing brace
+    until ``num_predict`` is exhausted - a silent multi-minute stall. Stopping at the
+    closing brace removes it and saves tokens on every step.
+    """
+
+    def __init__(self) -> None:
+        self.depth = 0
+        self.started = False
+        self.in_string = False
+        self.escape = False
+        self.complete = False
+
+    def feed(self, chunk: str) -> bool:
+        for ch in chunk:
+            if self.complete:
+                break
+            if self.in_string:
+                if self.escape:
+                    self.escape = False
+                elif ch == "\\":
+                    self.escape = True
+                elif ch == '"':
+                    self.in_string = False
+                continue
+            if ch == '"' and self.started:
+                self.in_string = True
+            elif ch == "{":
+                self.depth += 1
+                self.started = True
+            elif ch == "}" and self.started:
+                self.depth -= 1
+                if self.depth == 0:
+                    self.complete = True
+        return self.complete
 
 
 def format_delivery_report(report: dict[str, Any]) -> str:
-    """Render Agent 03's Final Delivery Report for terminal display."""
-    lines = ["", "=" * 60, "FINAL DELIVERY REPORT", "=" * 60]
+    """Render the Integrator's Final Delivery Report for terminal display."""
+    lines = ["", "=" * 64, "FINAL DELIVERY REPORT", "=" * 64]
     fields = [
         ("Application Name", "application_name"),
         ("Project Location", "project_location"),
@@ -280,15 +192,11 @@ def format_delivery_report(report: dict[str, Any]) -> str:
         ("API Docs URL", "api_docs_url"),
         ("Technology Stack", "technology_stack"),
         ("Implemented Modules", "implemented_modules"),
-        ("Completed Features", "completed_features"),
-        ("Frontend URL", "frontend_url"),
-        ("Backend URL", "backend_url"),
-        ("Database Status", "database_status"),
+        ("Agents / Tasks", "agents"),
         ("Test & Health Check Output", "test_and_health_check_output"),
-        ("Test Execution Results", "test_execution_results"),
         ("Fixes Applied", "fixes_applied"),
-        ("How To Stop / Restart", "how_to_stop_or_restart"),
         ("Remaining Issues", "remaining_issues"),
+        ("How To Stop / Restart", "how_to_stop_or_restart"),
         ("Run Instructions", "run_instructions"),
     ]
     for label, key in fields:
@@ -296,16 +204,50 @@ def format_delivery_report(report: dict[str, Any]) -> str:
         if isinstance(value, list):
             if value:
                 lines.append(f"{label}:")
-                for item in value:
-                    lines.append(f"  - {item}")
+                lines.extend(f"  - {item}" for item in value)
         elif value:
             lines.append(f"{label}: {value}")
-    lines.append("=" * 60)
+    lines.append("=" * 64)
     return "\n".join(lines)
 
 
+def _short(text: Any, limit: int) -> str:
+    s = str(text)
+    return s if len(s) <= limit else s[: limit - 20] + f"...[+{len(s) - limit + 20} chars]"
+
+
+def _tail(text: Any, limit: int) -> str:
+    s = str(text or "")
+    return s if len(s) <= limit else "...[truncated]..." + s[-limit:]
+
+
+def compute_waves(tasks: list[dict[str, Any]]) -> list[list[str]]:
+    """Group task ids into execution waves (tasks in one wave can run in parallel)."""
+    level: dict[str, int] = {}
+    ids = {t["id"] for t in tasks}
+    remaining = list(tasks)
+    for _ in range(len(tasks) + 1):
+        progressed = False
+        for task in list(remaining):
+            deps = [d for d in task.get("depends_on", []) if d in ids]
+            if all(d in level for d in deps):
+                level[task["id"]] = 1 + max((level[d] for d in deps), default=-1)
+                remaining.remove(task)
+                progressed = True
+        if not progressed:
+            break
+    for task in remaining:
+        level[task["id"]] = max(level.values(), default=-1) + 1
+    waves: dict[int, list[str]] = {}
+    for tid, lvl in level.items():
+        waves.setdefault(lvl, []).append(tid)
+    return [waves[k] for k in sorted(waves)]
+
+
 class MultiAgentOrchestrator:
-    """Coordinates Stage 1 (Agent 01), parallel Stage 2 (02A + 02B), and Stage 3 (Agent 03)."""
+    """Drives IncepteoAI -> Planner -> parallel Specialists -> Integrator, continuously."""
+
+    WINDOW = 8  # recent messages kept verbatim in each agent turn (ledger covers the rest)
 
     def __init__(
         self,
@@ -316,7 +258,12 @@ class MultiAgentOrchestrator:
         input_fn: Callable[[str], str] = input,
         out: TextIO = sys.stdout,
         options: dict[str, Any] | None = None,
-        max_build_steps: int = 40,
+        max_build_steps: int = 18,
+        max_integration_steps: int = 32,
+        max_parallel: int = 4,
+        max_tasks: int = 14,
+        controller: RunController | None = None,
+        conflict_resolver: Callable[[Path], str] | None = None,
     ) -> None:
         self.client = client
         self.model = model
@@ -325,893 +272,1306 @@ class MultiAgentOrchestrator:
         self.input_fn = input_fn
         self.out = out
         self.options = options
-        self.max_build_steps = max_build_steps
+        self.max_build_steps = max(4, int(max_build_steps))
+        self.max_integration_steps = max(6, int(max_integration_steps))
+        self.max_parallel = max(1, int(max_parallel))
+        self.max_tasks = max(1, int(max_tasks))
+        self.controller = controller or RunController()
+        self.conflict_resolver = conflict_resolver
+        self.incepteo = IncepteoAI(client, model, options=options)
+        self.context: ProjectContext | None = None
+        self.tracker: ExecutionTracker | None = None
+        self.workspace: ProjectWorkspace | None = None
+        self.console: Any = None  # set by ControlConsole for control-file commands
         self._out_lock = threading.Lock()
+        self._jump: WorkflowPhase | None = None
+        self._running_ids: set[str] = set()
+        self._last_save = 0.0
+        self._control_offset = 0
+        self._active = threading.Event()
 
+    # ==================================================================== output/persist
     def _write_out(self, text: str) -> None:
         with self._out_lock:
             self.out.write(text)
             self.out.flush()
 
-    def _stream_agent_response(
-        self, system_prompt: str, messages: list[dict[str, str]]
-    ) -> str:
-        full_messages = [{"role": "system", "content": system_prompt}, *messages]
-        chunks: list[str] = []
-        try:
-            for chunk in self.client.chat_stream(
-                self.model, full_messages, options=self.options
-            ):
-                self._write_out(chunk)
-                chunks.append(chunk)
-        except OllamaRepetitionError as exc:
-            self._write_out("\n")
-            raise exc
-        self._write_out("\n")
-        return "".join(chunks)
+    def _log(self, who: str, message: str) -> None:
+        self._write_out(f"[{who}] {message}\n")
 
-    def _stream_json_agent_response(
-        self,
-        agent_label: str,
-        system_prompt: str,
-        messages: list[dict[str, str]],
-        step: int,
-    ) -> str:
-        """Stream a JSON-emitting agent turn while avoiding raw JSON noise."""
-        full_messages = [{"role": "system", "content": system_prompt}, *messages]
-        chunks: list[str] = []
-        self._write_out(f"[{agent_label} #{step}] Generating...\n")
-        for chunk in self.client.chat_stream(
-            self.model, full_messages, options=self.options
-        ):
-            chunks.append(chunk)
-        return "".join(chunks)
+    def _banner(self, title: str) -> None:
+        self._write_out(f"\n{'=' * 64}\n{title}\n{'=' * 64}\n")
 
-    def _fail_run(
-        self, tracker: ExecutionTracker, agent: str, reason: str
-    ) -> None:
-        """Record a blocker, mark the run FAILED, and print a resume command."""
-        ctx = tracker.context
-        tracker.record_blocker(reason)
-        self._transition(tracker, WorkflowPhase.FAILED, agent=agent, reason=reason)
-        self._write_out(
-            f"\n[Orchestrator] Run {ctx.run_id} failed ({reason}). Resume later with:\n"
-            f"  python main.py --resume {ctx.run_id}\n"
-        )
+    @property
+    def _lock(self) -> threading.RLock:
+        assert self.tracker is not None
+        return self.tracker._lock
 
-    def _call_with_timeout_retry(
-        self,
-        tracker: ExecutionTracker,
-        agent_name: str,
-        fn: Callable[[], str],
-    ) -> str:
-        """Retry once if Ollama times out (e.g., during initial model cold-load)."""
-        try:
-            return fn()
-        except OllamaError as exc:
-            if isinstance(exc, OllamaRepetitionError) or "timed out" not in str(exc).lower():
-                raise
-            self._write_out(
-                f"\n[Orchestrator] {agent_name} request timed out; retrying once...\n"
-            )
-            tracker.record_event(
-                agent=agent_name,
-                event="ollama_timeout_retry",
-                status="warning",
-                details=str(exc),
-            )
-            return fn()
+    def _checkpoint(self, force: bool = False) -> None:
+        if self.context is None or self.tracker is None:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_save < 0.75:
+            return
+        with self._lock:
+            for attempt in range(3):
+                try:
+                    self.store.save(self.context)
+                    break
+                except RuntimeError:  # concurrent mutation during serialization
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.02)
+            self._last_save = now
 
-    def _generate_with_loop_guard(
-        self,
-        tracker: ExecutionTracker,
-        agent_name: str,
-        system_prompt: str,
-        base_prompt: str,
-        allow_diagrams: bool = False,
-    ) -> str:
-        """Stream an agent response while breaking repetition loops and enforcing no-code."""
-        try:
-            response = self._call_with_timeout_retry(
-                tracker,
-                agent_name,
-                lambda: self._stream_agent_response(
-                    system_prompt, [{"role": "user", "content": base_prompt}]
-                ),
-            )
-        except OllamaRepetitionError as exc:
-            self._write_out(
-                f"\n[Orchestrator] Repetition loop detected in {agent_name} ({exc}). "
-                "Stopping loop and regenerating concisely...\n"
-            )
-            tracker.record_event(
-                agent=agent_name,
-                event="repetition_loop_retry",
-                status="warning",
-                details=str(exc),
-            )
-            anti_loop_prompt = (
-                f"{base_prompt}\n\n"
-                "CRITICAL ANTI-LOOP INSTRUCTION: Your previous response got stuck in a "
-                "repetition loop. Produce a concise, complete response without repeating lines "
-                "or sections. Keep any folder structure to at most 3 directory levels and under "
-                "25 lines total."
-            )
-            try:
-                response = self._stream_agent_response(
-                    system_prompt, [{"role": "user", "content": anti_loop_prompt}]
-                )
-            except OllamaRepetitionError as exc2:
-                cleaned = truncate_repetition_tail(exc2.partial_text)
-                if len(cleaned) < 120:
-                    raise
-                self._write_out(
-                    f"\n[Orchestrator] Trimmed trailing repetition from {agent_name} output.\n"
-                )
-                tracker.record_event(
-                    agent=agent_name,
-                    event="repetition_tail_trimmed",
-                    status="warning",
-                    details=str(exc2),
-                )
-                response = cleaned
+    def _transition(self, target: WorkflowPhase, agent: str, reason: str = "") -> None:
+        assert self.tracker is not None
+        with self._lock:
+            validate_transition(self.tracker.context.phase, target)
+            validate_handoff(target, self.tracker.context)
+            self.tracker.transition(target, agent=agent, reason=reason)
 
-        return self._enforce_no_code(
-            tracker=tracker,
-            agent_name=agent_name,
-            system_prompt=system_prompt,
-            base_prompt=base_prompt,
-            response=response,
-            allow_diagrams=allow_diagrams,
-        )
+    @property
+    def is_active(self) -> bool:
+        return self._active.is_set()
 
-    def _enforce_no_code(
-        self,
-        tracker: ExecutionTracker,
-        agent_name: str,
-        system_prompt: str,
-        base_prompt: str,
-        response: str,
-        allow_diagrams: bool = False,
-    ) -> str:
-        """Ensure Agent 01 never passes rough/implementation code downstream."""
-        current = response
-        notice = "[Code omitted: only build agents write implementation code after approval.]"
-        if not contains_forbidden_code(current, allow_diagrams=allow_diagrams):
-            return current
-
-        stripped = strip_forbidden_code_blocks(current, allow_diagrams=allow_diagrams)
-        meaningful = stripped.replace(notice, "").strip()
-        if len(meaningful) >= 200:
-            self._write_out(
-                f"\n[Orchestrator] Removed prohibited code snippet from {agent_name} output "
-                "(only build agents write code); proceeding.\n"
-            )
-            tracker.record_event(
-                agent=agent_name,
-                event="no_code_blocks_stripped",
-                status="warning",
-                details="Stripped code snippet while preserving valid deliverable.",
-            )
-            return stripped
-
-        for attempt in range(1, 3):
-            self._write_out(
-                f"\n[Orchestrator] Code detected in {agent_name} output "
-                "(only build agents may write code). Regenerating without code...\n"
-            )
-            tracker.record_event(
-                agent=agent_name,
-                event=f"no_code_violation_retry_{attempt}",
-                status="warning",
-                details="Detected prohibited code block or code syntax.",
-            )
-            correction = (
-                "POLICY VIOLATION: Your previous output included code blocks or implementation code. "
-                "Agent 01 is STRICTLY FORBIDDEN from writing any code, rough code, "
-                "or code snippets—only build agents write code after user approval.\n"
-                "Rewrite your complete deliverable using ONLY Markdown headings, bullet lists, "
-                "and Markdown tables, with ZERO code blocks or code snippets."
-            )
-            try:
-                current = self._stream_agent_response(
-                    system_prompt,
-                    [
-                        {"role": "user", "content": base_prompt},
-                        {"role": "assistant", "content": current},
-                        {"role": "user", "content": correction},
-                    ],
-                )
-            except OllamaRepetitionError as exc:
-                cleaned = truncate_repetition_tail(exc.partial_text)
-                if cleaned:
-                    current = cleaned
-                break
-            if not contains_forbidden_code(current, allow_diagrams=allow_diagrams):
-                return current
-
-        tracker.record_event(
-            agent=agent_name,
-            event="no_code_blocks_stripped",
-            status="warning",
-            details="Stripped residual code blocks after retry limit.",
-        )
-        return strip_forbidden_code_blocks(current, allow_diagrams=allow_diagrams)
-
-    def _transition(
-        self,
-        tracker: ExecutionTracker,
-        target: WorkflowPhase,
-        agent: str,
-        reason: str = "",
-    ) -> None:
-        with tracker._lock:
-            validate_transition(tracker.context.phase, target)
-            validate_handoff(target, tracker.context)
-            tracker.transition(target, agent=agent, reason=reason)
-
-    def run_new(self, user_prompt: str) -> ProjectContext:
-        """Start the parallel multi-agent workflow from a user prompt."""
+    # ==================================================================== entry points
+    def run_new(
+        self, user_prompt: str, chat_history: list[dict[str, str]] | None = None
+    ) -> ProjectContext:
+        """Start a new continuous run from the initial prompt (no approval gate)."""
         context = ProjectContext.new(model=self.model, user_prompt=user_prompt)
+        if chat_history:
+            context.chat_history = list(chat_history)
         self.store.save(context)
         self._write_out(
-            f"\n[Orchestrator] Started run {context.run_id} (model: {self.model})\n"
+            f"\n[Orchestrator] Run {context.run_id} started (model: {self.model}, "
+            f"up to {self.max_parallel} agents in parallel). Type /help any time to steer it.\n"
         )
         return self.execute(context)
 
     def resume(self, run_id: str) -> ProjectContext:
-        """Resume a previously persisted workflow run."""
         context = self.store.load(run_id)
         if self.model:
             context.model = self.model
-        if context.phase == WorkflowPhase.FAILED:
-            target_phase = _infer_resume_phase(context)
-            tracker = ExecutionTracker(context, self.store)
-            self._transition(
-                tracker,
-                target_phase,
-                agent="orchestrator",
-                reason="Resuming previously failed run",
-            )
-            self._write_out(
-                f"\n[Orchestrator] Recovered failed run {context.run_id} -> "
-                f"phase {context.phase.value}\n"
-            )
-        else:
-            self._write_out(
-                f"\n[Orchestrator] Resuming run {context.run_id} at phase {context.phase.value}\n"
-            )
+        self._write_out(
+            f"\n[Orchestrator] Resuming run {context.run_id} from phase {context.phase.value}"
+            + (f" (checkpoint: {context.stopped_from})" if context.stopped_from else "")
+            + "\n"
+        )
         return self.execute(context)
 
+    def _infer_resume_phase(self, ctx: ProjectContext) -> WorkflowPhase:
+        if ctx.stopped_from:
+            phase = parse_phase(ctx.stopped_from)
+            if phase in _RECOVERABLE:
+                if phase == P.BUILD and not ctx.tasks:
+                    return P.PLANNING if ctx.requirements_spec else P.INCEPTION
+                if phase == P.INTEGRATION and not ctx.project_path:
+                    return P.PLANNING
+                return phase
+        if not ctx.requirements_spec.strip():
+            return P.INCEPTION
+        if not ctx.tasks:
+            return P.PLANNING
+        if any(t["status"] not in TERMINAL_TASK_STATES for t in ctx.tasks):
+            return P.BUILD
+        return P.INTEGRATION
+
+    # ==================================================================== main driver
     def execute(self, context: ProjectContext) -> ProjectContext:
-        """Drive the workflow state machine from context.phase until pause or completion."""
-        tracker = ExecutionTracker(context, self.store)
+        """Drive the workflow continuously until completion, stop or failure."""
+        self.context = context
+        self.tracker = ExecutionTracker(context, self.store)
+        if self.controller.stopped:
+            self.controller.reset()
+        self._jump = None
+        self._active.set()
+        try:
+            if context.phase == P.USER_PROMPT:
+                self._transition(P.INCEPTION, "orchestrator", "Initial prompt received")
+            elif context.phase in {P.STOPPED, P.FAILED}:
+                target = self._infer_resume_phase(context)
+                self._transition(target, "orchestrator", "Resumed from checkpoint")
+            # Apply anything the human queued while the run was idle/stopped/finished.
+            self._apply_events()
+            self._consume_jump()
+            if context.phase == P.COMPLETED and self._pending_work():
+                self._transition(P.BUILD, "orchestrator", "New work after completion")
 
-        if context.phase == WorkflowPhase.USER_PROMPT:
-            self._transition(
-                tracker,
-                WorkflowPhase.AGENT_01_REQUIREMENTS,
-                agent="orchestrator",
-                reason="Initial user prompt received",
-            )
+            while context.phase != P.COMPLETED:
+                self._apply_events()
+                if self._consume_jump():
+                    continue
+                phase = context.phase
+                try:
+                    if phase == P.INCEPTION:
+                        self._run_inception()
+                        if not self._consume_jump():
+                            self._transition(P.PLANNING, INCEPTEO_NAME, "Specification ready")
+                    elif phase == P.PLANNING:
+                        self._run_planning()
+                        if not self._consume_jump():
+                            self._transition(P.BUILD, "planner", "Task graph ready")
+                    elif phase == P.BUILD:
+                        self._run_build()
+                        if not self._consume_jump():
+                            self._transition(P.INTEGRATION, "orchestrator", "All build tasks finished")
+                    elif phase == P.INTEGRATION:
+                        finished = self._run_integration()
+                        if not self._consume_jump() and finished:
+                            self._transition(P.COMPLETED, "integrator", "Delivered")
+                            self._write_out(format_delivery_report(context.final_report or {}) + "\n")
+                    else:
+                        raise WorkflowViolationError(f"Cannot execute from phase {phase.value}")
+                except _PhaseJump:
+                    self._consume_jump()
+            return context
+        except (RunStopped, KeyboardInterrupt):
+            self.controller.stop()
+            self._halt("STOPPED", P.STOPPED, "Stopped by user; state checkpointed")
+            return context
+        except OllamaError as exc:
+            self.controller.stop()
+            self._halt(str(exc), P.FAILED, str(exc))
+            raise
+        finally:
+            self._running_ids.clear()
+            self._checkpoint(force=True)
+            self._active.clear()
 
-        if context.phase in {
-            WorkflowPhase.AGENT_01_REQUIREMENTS,
-            WorkflowPhase.AGENT_01_CLARIFICATION,
-        }:
-            self._run_agent_01(tracker)
-
-        if context.phase in {
-            WorkflowPhase.REQUIREMENTS_SPEC,
-            WorkflowPhase.DEVELOPMENT_BLUEPRINT,
-        }:
-            self._transition(
-                tracker,
-                WorkflowPhase.USER_APPROVAL_GATE,
-                agent="orchestrator",
-                reason="Architecture and contract presented at approval gate",
-            )
-
-        while context.phase == WorkflowPhase.USER_APPROVAL_GATE:
-            approved = self._handle_approval_gate(tracker)
-            if not approved:
-                return context
-
-        if context.phase == WorkflowPhase.STAGE_2_PARALLEL_BUILD:
-            self._run_stage_2_parallel(tracker)
-
-        if context.phase == WorkflowPhase.AGENT_03_DEVELOPMENT:
-            self._run_agent_03(tracker)
-
-        return context
-
-    def _run_agent_01(
-        self, tracker: ExecutionTracker, revision_feedback: str = ""
-    ) -> None:
-        ctx = tracker.context
-        for round_idx in range(3):
-            if ctx.phase == WorkflowPhase.AGENT_01_CLARIFICATION:
-                self._write_out("\n[Agent 01 Clarification Needed]\n")
-                answer = self.input_fn("Your answers: ").strip()
-                ctx.clarifications[-1]["answer"] = answer
-                self.store.save(ctx)
-                self._transition(
-                    tracker,
-                    WorkflowPhase.AGENT_01_REQUIREMENTS,
-                    agent="user",
-                    reason="Clarification answers provided",
-                )
-
-            self._write_out("\n" + "=" * 60 + "\n")
-            self._write_out("STAGE 1 - AGENT 01: REQUIREMENTS, ARCHITECTURE & CONTRACT ARCHITECT\n")
-            self._write_out("=" * 60 + "\n")
-
-            clarification_block = ""
-            if ctx.clarifications:
-                pairs = [
-                    f"Questions:\n{c['question']}\nUser Answers:\n{c.get('answer', '')}"
-                    for c in ctx.clarifications
-                ]
-                clarification_block = "\n\nClarifications:\n" + "\n---\n".join(pairs)
-
-            revision_block = ""
-            if revision_feedback:
-                revision_block = (
-                    f"\n\nPrevious Architecture & Contract:\n{ctx.requirements_spec}\n\n"
-                    f"User Requested Revisions (incorporate all of these):\n{revision_feedback}"
-                )
-
-            prompt_content = (
-                f"User Application Request:\n{ctx.user_prompt}"
-                f"{clarification_block}"
-                f"{revision_block}\n\n"
-                + (
-                    "All clarifications have been answered. Produce the complete Requirements, "
-                    "Architecture & Contract specification now without asking more questions."
-                    if round_idx == 2 or revision_feedback
-                    else ""
-                )
-            ).strip()
-
-            try:
-                response = self._generate_with_loop_guard(
-                    tracker=tracker,
-                    agent_name="agent_01",
-                    system_prompt=AGENT_01_PROMPT,
-                    base_prompt=prompt_content,
-                    allow_diagrams=True,
-                )
-            except OllamaError as exc:
-                self._fail_run(tracker, agent="agent_01", reason=str(exc))
-                raise
-
-            if (
-                not revision_feedback
-                and response.lstrip().startswith("[CLARIFICATION_NEEDED]")
-                and round_idx < 2
-            ):
-                ctx.clarifications.append({"question": response.strip(), "answer": ""})
-                self._transition(
-                    tracker,
-                    WorkflowPhase.AGENT_01_CLARIFICATION,
-                    agent="agent_01",
-                    reason="Clarification requested from user",
-                )
-                continue
-
-            ctx.requirements_spec = response.strip()
-            ctx.development_blueprint = ctx.requirements_spec
-            ctx.backend_required = extract_backend_required(ctx.requirements_spec)
-            ctx.application_name = extract_application_name(
-                ctx.requirements_spec, fallback=ctx.application_name or "Generated_App"
-            )
-            flag = "YES" if ctx.backend_required else "NO"
-            self._write_out(f"\n[Orchestrator] Routing flag: BACKEND_REQUIRED={flag}\n")
-            tracker.record_event(
-                agent="orchestrator",
-                event="routing_decision",
-                status="ok",
-                details=f"BACKEND_REQUIRED={flag}",
-            )
-            self._transition(
-                tracker,
-                WorkflowPhase.REQUIREMENTS_SPEC,
-                agent="agent_01",
-                reason="Architecture and API/Data contract completed",
-            )
-            return
-
-    def _handle_approval_gate(self, tracker: ExecutionTracker) -> bool:
-        ctx = tracker.context
-        flag = "YES" if _resolve_backend_required(ctx) else "NO"
-        self._write_out("\n" + "-" * 60 + "\n")
-        self._write_out("APPROVAL GATE (Stage 1 -> Stage 2 Parallel Build)\n")
+    def _halt(self, label: str, phase: WorkflowPhase, reason: str) -> None:
+        ctx = self.context
+        assert ctx is not None and self.tracker is not None
+        with self._lock:
+            if ctx.phase not in {P.STOPPED, P.FAILED, P.COMPLETED}:
+                ctx.stopped_from = ctx.phase.value
+            for task in ctx.tasks:
+                if task["status"] == "running":
+                    task["status"] = "pending"
+            if phase == P.FAILED:
+                self.tracker.record_blocker(reason)
+            if ctx.phase != phase and ctx.phase != P.COMPLETED:
+                self.tracker.transition(phase, agent="orchestrator", reason=reason)
         self._write_out(
-            f"Run ID: {ctx.run_id} | Application: {ctx.application_name} | "
-            f"BACKEND_REQUIRED={flag}\n"
+            f"\n[Orchestrator] Run {ctx.run_id} {label.lower() if phase == P.STOPPED else 'failed: ' + label}."
+            f" Continue later with:\n  python main.py --resume {ctx.run_id}\n"
         )
-        self._write_out(
-            "Options: 'approve' to launch Stage 2 (Frontend + Backend in parallel), "
-            "'pause' to save & exit, or type revision instructions for Agent 01.\n"
-        )
-        decision = self.input_fn("Approval decision: ").strip()
 
-        normalized = decision.lower()
-        if normalized in {"approve", "approved", "yes", "y"}:
-            ctx.blueprint_approved = True
-            self._transition(
-                tracker,
-                WorkflowPhase.STAGE_2_PARALLEL_BUILD,
-                agent="user",
-                reason="Architecture and contract explicitly approved by user",
-            )
-            return True
-
-        if normalized in {"pause", "quit", "exit", "stop"}:
-            self.store.save(ctx)
-            self._write_out(
-                f"\n[Orchestrator] Paused at approval gate. Resume later with:\n"
-                f"  python main.py --resume {ctx.run_id}\n"
-            )
+    def _consume_jump(self) -> bool:
+        if self._jump is None:
             return False
-
-        if not decision:
-            self._write_out("Please enter 'approve', 'pause', or specific revision notes.\n")
-            return True
-
-        ctx.blueprint_revisions.append(ctx.requirements_spec)
-        self._transition(
-            tracker,
-            WorkflowPhase.AGENT_01_REQUIREMENTS,
-            agent="user",
-            reason=f"Revision requested: {decision[:120]}",
-        )
-        self._run_agent_01(tracker, revision_feedback=decision)
-        self._transition(
-            tracker,
-            WorkflowPhase.USER_APPROVAL_GATE,
-            agent="orchestrator",
-            reason="Revised specification returned to approval gate",
-        )
+        target, self._jump = self._jump, None
+        ctx = self.context
+        assert ctx is not None
+        if target == P.BUILD and not ctx.tasks:
+            target = P.PLANNING
+        if target in {P.PLANNING, P.BUILD} and not ctx.requirements_spec.strip():
+            target = P.INCEPTION
+        self._transition(target, "user", "Human steering: continue from checkpoint")
         return True
 
-    def _resolve_project_conflict(self, existing_path: Path) -> str:
-        self._write_out(
-            f"\n[Project Storage] Directory already exists: {existing_path}\n"
-        )
-        choice = self.input_fn(
-            "Choose action: 'version' (create _v2), 'update' (modify existing), or 'cancel': "
-        ).strip()
-        return choice or "cancel"
+    def _pending_work(self) -> bool:
+        ctx = self.context
+        return bool(ctx and any(t["status"] not in TERMINAL_TASK_STATES for t in ctx.tasks))
 
-    def _ensure_project_workspace(self, ctx: ProjectContext) -> ProjectWorkspace:
-        backend_required = _resolve_backend_required(ctx)
+    # ==================================================================== LLM helpers
+    def _json_options(self) -> dict[str, Any]:
+        opts: dict[str, Any] = {"temperature": 0.2}
+        if self.options:
+            opts.update(self.options)
+        return opts
+
+    def _llm_json(
+        self, agent_id: str, system_prompt: str, messages: list[dict[str, str]]
+    ) -> str:
+        """One JSON-mode LLM turn with stop-awareness, early completion and smart retries."""
+        full = [{"role": "system", "content": system_prompt}, *messages]
+        delays = (2.0, 5.0)
+        attempt = 0
+        while True:
+            self.controller.checkpoint(agent_id)
+            chunks: list[str] = []
+            tracker = JsonCompletionTracker()
+            try:
+                for chunk in self.client.chat_stream(
+                    self.model,
+                    full,
+                    options=self._json_options(),
+                    response_format="json",
+                    should_stop=lambda: self.controller.should_abort(agent_id),
+                    max_output_chars=200000,
+                ):
+                    chunks.append(chunk)
+                    if tracker.feed(chunk):
+                        break
+                return "".join(chunks)
+            except OllamaCancelledError:
+                if self.controller.stopped:
+                    raise RunStopped("Run stopped by user.")
+                raise TaskCancelled(f"{agent_id} cancelled")
+            except OllamaRepetitionError as exc:
+                return truncate_repetition_tail(exc.partial_text)
+            except OllamaError as exc:
+                msg = str(exc).lower()
+                transient = "timed out" in msg or "lost connection" in msg or "(5" in msg
+                if not transient or attempt >= len(delays):
+                    raise
+                if self.tracker:
+                    self.tracker.record_event(agent_id, "llm_retry", "warning", str(exc)[:300])
+                self._log(agent_id, f"LLM call failed transiently ({_short(exc, 120)}); retrying")
+                time.sleep(delays[attempt])
+                attempt += 1
+
+    def _stream_sink(self, prefix: str) -> Callable[[str], None]:
+        self._write_out(prefix)
+        return lambda chunk: self._write_out(chunk)
+
+    # ==================================================================== INCEPTION
+    def _run_inception(self) -> None:
+        ctx = self.context
+        assert ctx is not None
+        self._banner(f"{INCEPTEO_NAME}: REQUIREMENTS, ARCHITECTURE & CONTRACT")
+        stop = lambda: self.controller.should_abort(INCEPTEO_NAME.lower())
+        updates = [u for u in ctx.requirement_updates if not u.get("applied")]
+        try:
+            if ctx.requirements_spec.strip() and updates:
+                change = "\n".join(f"- {u['text']}" for u in updates)
+                spec = self.incepteo.revise_spec(
+                    ctx.requirements_spec, change, sink=self._stream_sink(""), should_stop=stop
+                )
+            else:
+                prompt = ctx.user_prompt
+                if ctx.requirement_updates:
+                    prompt += "\n\nAdditional requirements from the user:\n" + "\n".join(
+                        f"- {u['text']}" for u in ctx.requirement_updates
+                    )
+                spec = self.incepteo.write_spec(
+                    prompt, ctx.chat_history, sink=self._stream_sink(""), should_stop=stop
+                )
+        except OllamaCancelledError:
+            raise RunStopped("Run stopped by user.")
+        self._set_spec(spec)
+        with self._lock:
+            for u in ctx.requirement_updates:
+                u["applied"] = True
+        self._write_out("\n")
+        if not ctx.requirements_spec.strip():
+            self._set_spec(f"Application Name: Generated_App\n\n## Request\n{ctx.user_prompt}")
+        self._ensure_workspace()
+        flag = "YES" if ctx.backend_required else "NO"
+        self._log(
+            "Orchestrator",
+            f"Application: {ctx.application_name} | BACKEND_REQUIRED={flag} | "
+            f"project: {ctx.project_path} -> continuing to planning (no approval gate)",
+        )
+
+    def _set_spec(self, spec: str) -> None:
+        ctx = self.context
+        assert ctx is not None
+        with self._lock:
+            if ctx.requirements_spec.strip() and ctx.requirements_spec != spec:
+                ctx.spec_history.append(ctx.requirements_spec)
+            ctx.requirements_spec = spec.strip()
+            ctx.backend_required = extract_backend_required(ctx.requirements_spec)
+            if not ctx.application_name:
+                ctx.application_name = extract_application_name(
+                    ctx.requirements_spec, fallback="Generated_App"
+                )
+        self._checkpoint(force=True)
+
+    def _ensure_workspace(self) -> ProjectWorkspace:
+        ctx = self.context
+        assert ctx is not None
         if not ctx.project_path:
             project_dir = prepare_project_directory(
                 ctx.application_name or "Generated_App",
                 projects_root=self.projects_root,
-                conflict_resolver=self._resolve_project_conflict,
+                conflict_resolver=self.conflict_resolver,  # None -> non-blocking versioning
             )
             ctx.project_path = str(project_dir)
-            self.store.save(ctx)
+            self._checkpoint(force=True)
+        if self.workspace is None or self.workspace.project_root != Path(ctx.project_path).resolve():
+            self.workspace = ProjectWorkspace(Path(ctx.project_path))
+        self.workspace.initialize_standard_layout(backend_required=bool(ctx.backend_required))
+        return self.workspace
+
+    # ==================================================================== PLANNING
+    def _run_planning(self) -> None:
+        ctx = self.context
+        assert ctx is not None
+        self._banner("PLANNER: DYNAMIC TASK DECOMPOSITION")
+        workspace = self._ensure_workspace()
+        existing_files = workspace.list_files(limit=120)
+        user_msg = (
+            f"Application: {ctx.application_name}\nBACKEND_REQUIRED: "
+            f"{'YES' if ctx.backend_required else 'NO'}\nMaximum tasks: {self.max_tasks}\n"
+            + (f"Files already in the project (reuse, don't recreate): {existing_files}\n" if existing_files else "")
+            + f"\nSPECIFICATION:\n{ctx.requirements_spec}"
+        )
+        messages = [{"role": "user", "content": user_msg}]
+        tasks: list[dict[str, Any]] = []
+        notes: list[str] = []
+        for attempt in range(2):
+            try:
+                raw = self._llm_json("planner", PLANNER_PROMPT, messages)
+                parsed = extract_json_object(raw, required_key="tasks")
+                tasks, notes = validate_plan(
+                    parsed.get("tasks"),
+                    bool(ctx.backend_required),
+                    project_name=ctx.application_name,
+                    max_tasks=self.max_tasks,
+                )
+            except ValueError as exc:
+                notes = [f"planner output invalid: {exc}"]
+                tasks = []
+            if tasks:
+                break
+            messages = messages + [
+                {"role": "assistant", "content": "(invalid plan)"},
+                {"role": "user", "content": "Return ONLY the JSON object {\"tasks\": [...]} with at least one task."},
+            ]
+        if not tasks:
+            tasks = fallback_plan(bool(ctx.backend_required))
+            notes.append("using deterministic fallback plan")
+        with self._lock:
+            if ctx.tasks:
+                ctx.execution_history.append(
+                    {"event": "plan_replaced", "old_tasks": [t["id"] for t in ctx.tasks]}
+                )
+            ctx.tasks = tasks
+            ctx.plan_version += 1
+            ctx.integrator_messages = []
+            ctx.integrator_ledger = {}
+        for note in notes:
+            self.tracker.record_event("planner", "plan_note", "warning", note)  # type: ignore[union-attr]
+        self._print_plan(tasks, notes)
+        self._checkpoint(force=True)
+
+    def _print_plan(self, tasks: list[dict[str, Any]], notes: list[str]) -> None:
+        waves = compute_waves(tasks)
+        lines = [f"[Planner] {len(tasks)} tasks -> {len(tasks)} specialist agents in {len(waves)} wave(s)"]
+        for idx, wave in enumerate(waves, 1):
+            lines.append(f"  Wave {idx} ({'parallel' if len(wave) > 1 else 'sequential'}):")
+            for tid in wave:
+                t = next(x for x in tasks if x["id"] == tid)
+                deps = f" <- {', '.join(t['depends_on'])}" if t["depends_on"] else ""
+                lines.append(f"    {t['id']:<4} [{t['role']}] {t['title']}  scope={t['scope']}{deps}")
+        for note in notes:
+            lines.append(f"  note: {note}")
+        self._write_out("\n".join(lines) + "\n")
+
+    # ==================================================================== BUILD (DAG)
+    def _ready_tasks(self, ids: set[str] | None) -> list[dict[str, Any]]:
+        ctx = self.context
+        assert ctx is not None
+        status = {t["id"]: t["status"] for t in ctx.tasks}
+        ready = []
+        for task in ctx.tasks:
+            if ids is not None and task["id"] not in ids:
+                continue
+            if task["status"] != "pending":
+                continue
+            if all(status.get(d, "done") in TERMINAL_TASK_STATES for d in task["depends_on"]):
+                ready.append(task)
+        return ready
+
+    def _run_build(self, only_ids: set[str] | None = None) -> None:
+        ctx = self.context
+        assert ctx is not None
+        self._ensure_workspace()
+        if only_ids is None:
+            self._banner("BUILD: DYNAMIC PARALLEL SPECIALIST AGENTS")
+        with self._lock:
+            for task in ctx.tasks:
+                if task["status"] == "running":
+                    task["status"] = "pending"  # resumed from checkpoint
+        pool = ThreadPoolExecutor(max_workers=self.max_parallel, thread_name_prefix="agent")
+        running: dict[Future, str] = {}
+        try:
+            while True:
+                if only_ids is None:
+                    self._apply_events()
+                if self._jump is not None:
+                    for tid in running.values():
+                        self.controller.cancel(tid)
+                    self._drain(running)
+                    return
+                if self.controller.stopped:
+                    self._drain(running)
+                    raise RunStopped("Run stopped by user.")
+                if not self.controller.paused:
+                    for task in self._ready_tasks(only_ids):
+                        if len(running) >= self.max_parallel:
+                            break
+                        with self._lock:
+                            task["status"] = "running"
+                            task["attempts"] = int(task.get("attempts", 0)) + 1
+                            self._running_ids.add(task["id"])
+                        self.controller.clear_cancel(task["id"])
+                        running[pool.submit(self._run_task_agent, task)] = task["id"]
+                if not running:
+                    pending = [
+                        t for t in ctx.tasks
+                        if t["status"] == "pending" and (only_ids is None or t["id"] in only_ids)
+                    ]
+                    if not pending:
+                        return
+                    if self.controller.paused:
+                        time.sleep(0.2)
+                        continue
+                    # Nothing runnable but work remains: a dependency can never finish.
+                    stuck = pending[0]
+                    self._log("Orchestrator", f"Releasing blocked dependencies of {stuck['id']} to keep flowing")
+                    with self._lock:
+                        stuck["depends_on"] = []
+                    continue
+                done, _ = wait(list(running), timeout=0.25, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    self._finish_task(running.pop(fut), fut)
+                self._checkpoint()
+        except BaseException:
+            self.controller.stop()
+            self._drain(running)
+            raise
+        finally:
+            pool.shutdown(wait=True)
+
+    def _drain(self, running: dict[Future, str]) -> None:
+        if running:
+            wait(list(running))
+            for fut, tid in list(running.items()):
+                try:
+                    self._finish_task(tid, fut)
+                except Exception:  # noqa: BLE001 - already shutting down
+                    pass
+            running.clear()
+
+    def _finish_task(self, task_id: str, fut: Future) -> None:
+        ctx = self.context
+        assert ctx is not None and self.tracker is not None
+        task = ctx.task(task_id)
+        self._running_ids.discard(task_id)
+        if task is None:
+            return
+        label = f"{task_id}:{task['role']}"
+        try:
+            result = fut.result()
+        except TaskCancelled:
+            self.controller.clear_cancel(task_id)
+            with self._lock:
+                if task.pop("restart_requested", False):
+                    self._reset_task(task, fresh=True)
+                    self._log(label, "restarted from checkpoint by user")
+                else:
+                    task["status"] = "pending"
+            return
+        except RunStopped:
+            with self._lock:
+                task["status"] = "pending"
+            return
+        except OllamaError as exc:
+            if "could not connect" in str(exc).lower():
+                with self._lock:
+                    task["status"] = "pending"
+                raise
+            self._task_crashed(task, label, exc)
+            return
+        except Exception as exc:  # noqa: BLE001 - one agent must never break the flow
+            self._task_crashed(task, label, exc)
+            return
+        with self._lock:
+            task["status"] = result.get("status", "done")
+            task["result"] = result
+            self.tracker.add_completed_task(f"[{label}] {task['title']} ({task['status']})")
+        files = result.get("files_created") or []
+        self._log(label, f"{task['status'].upper()} - {len(files)} file(s). {_short(result.get('notes', ''), 160)}")
+
+    def _task_crashed(self, task: dict[str, Any], label: str, exc: Exception) -> None:
+        assert self.tracker is not None
+        with self._lock:
+            if int(task.get("attempts", 0)) < 2:
+                task["status"] = "pending"
+                task["messages"].append(
+                    {"role": "user", "content": f"Your previous attempt crashed ({_short(exc, 300)}). Continue from the PROGRESS LEDGER."}
+                )
+                self._log(label, f"crashed ({_short(exc, 140)}); retrying once")
+            else:
+                task["status"] = "failed"
+                task["result"] = {"status": "failed", "notes": f"crashed: {_short(exc, 400)}", "files_created": list(task.get("ledger", {}).get("files", {}))}
+                self.tracker.add_failed_task(f"[{label}] {task['title']}", str(exc))
+                self._log(label, "FAILED after retry; the Integrator will cover it")
+
+    def _reset_task(self, task: dict[str, Any], fresh: bool) -> None:
+        task["status"] = "pending"
+        task["attempts"] = 0
+        task["result"] = None
+        if fresh:
+            task["messages"] = []
+            task["ledger"] = {}
+
+    def _run_task_agent(self, task: dict[str, Any]) -> dict[str, Any]:
+        ctx = self.context
+        assert ctx is not None and self.workspace is not None
+        agent_id = task["id"]
+        if not task["messages"]:
+            self.controller.mark_broadcast_seen(agent_id)
+            task["messages"].append({"role": "user", "content": self._task_brief(task)})
+        self._log(f"{agent_id}:{task['role']}", f"spawned -> {task['title']}")
+        system = build_specialist_prompt(task["role"], agent_id, task["scope"])
+        return self._agent_loop(
+            agent_id=agent_id,
+            role=task["role"],
+            label=f"{agent_id}:{task['role']}",
+            system_prompt=system,
+            state=task,
+            allowed_prefixes=task["scope"],
+            terminal_actions={"complete_task", "complete", "complete_worker"},
+            max_steps=self.max_build_steps,
+            allow_servers=False,
+            deliverables=task.get("deliverables", []),
+        )
+
+    def _task_brief(self, task: dict[str, Any]) -> str:
+        ctx = self.context
+        assert ctx is not None and self.workspace is not None
+        dep_lines = []
+        for dep_id in task["depends_on"]:
+            dep = ctx.task(dep_id)
+            if not dep:
+                continue
+            res = dep.get("result") or {}
+            dep_lines.append(
+                f"- {dep_id} [{dep['role']}] {dep['title']} -> {dep['status']}; files: "
+                f"{_short(res.get('files_created', []), 600)}; interfaces: {_short(res.get('interfaces', ''), 600)}; "
+                f"notes: {_short(res.get('notes', ''), 300)}"
+            )
+        board = "\n".join(f"- {b['from']}: {_short(b['message'], 300)}" for b in ctx.blackboard[-8:])
+        files = self.workspace.list_files(limit=150)
+        return (
+            f"PROJECT: {ctx.application_name} (paths are relative to the project root)\n"
+            f"YOUR TASK {task['id']} [{task['role']}]: {task['title']}\n{task['description']}\n"
+            + (f"Deliverables: {task['deliverables']}\n" if task.get("deliverables") else "")
+            + f"Write scope: {task['scope']}\n"
+            + ("\nFINISHED DEPENDENCIES:\n" + "\n".join(dep_lines) + "\n" if dep_lines else "")
+            + (f"\nTEAM NOTES:\n{board}\n" if board else "")
+            + f"\nCURRENT PROJECT FILES: {files}\n"
+            + f"\nSPECIFICATION (authoritative):\n{_short(ctx.requirements_spec, 14000)}\n\n"
+            "Start now. Respond with exactly one JSON action."
+        )
+
+    # ==================================================================== agent loop
+    def _render_ledger(self, ledger: dict[str, Any], step: int, max_steps: int) -> str:
+        files = ledger.get("files", {})
+        cmds = ledger.get("commands", [])[-6:]
+        lines = [f"PROGRESS LEDGER (your memory; step {step}/{max_steps}):"]
+        if files:
+            lines.append("Files you have written (complete - do NOT rewrite unless a check failed): "
+                         + ", ".join(f"{p}(x{n})" for p, n in files.items()))
         else:
-            project_dir = Path(ctx.project_path)
+            lines.append("Files you have written: none yet.")
+        if cmds:
+            lines.append("Recent commands: " + "; ".join(f"`{_short(c['cmd'], 80)}` -> exit {c['exit']}" for c in cmds))
+        remaining = max_steps - step
+        if remaining <= 3:
+            lines.append(f"ONLY {remaining} STEP(S) LEFT: finish now with your completion action.")
+        return "\n".join(lines)
 
-        workspace = ProjectWorkspace(project_dir)
-        workspace.initialize_standard_layout(backend_required=backend_required)
-        return workspace
-
-    def _run_stage_2_parallel(self, tracker: ExecutionTracker) -> None:
-        ctx = tracker.context
-        validate_handoff(WorkflowPhase.STAGE_2_PARALLEL_BUILD, ctx)
-        backend_required = _resolve_backend_required(ctx)
-        workspace = self._ensure_project_workspace(ctx)
-
-        self._write_out("\n" + "=" * 60 + "\n")
-        self._write_out("STAGE 2: PARALLEL EXECUTION (AGENT 02A FRONTEND + AGENT 02B BACKEND)\n")
-        self._write_out("=" * 60 + "\n")
-        self._write_out(
-            f"[Stage 2] Project directory: {workspace.project_root} "
-            f"(BACKEND_REQUIRED={'YES' if backend_required else 'NO'})\n"
-        )
-
-        spec = ctx.requirements_spec.strip() or ctx.development_blueprint.strip()
-        if not ctx.agent_02a_messages:
-            ctx.agent_02a_messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"Implement the frontend for `{ctx.application_name}` inside `frontend/` "
-                        f"(relative to `{workspace.project_root.name}`).\n\n"
-                        f"Approved Architecture & API Contract (from Agent 01):\n{spec}\n\n"
-                        "Use `write_files` batches to create all frontend files, run quick static/build "
-                        "checks if appropriate, and finish with `complete_worker`."
-                    ),
-                }
-            )
-        if backend_required and not ctx.agent_02b_messages:
-            ctx.agent_02b_messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"Implement the backend and database for `{ctx.application_name}` inside "
-                        f"`backend/` / `database/` (relative to `{workspace.project_root.name}`).\n\n"
-                        f"Approved Architecture & API Contract (from Agent 01):\n{spec}\n\n"
-                        "Use `write_files` batches to create all backend files and `.env.example`, "
-                        "run quick syntax/dependency checks, and finish with `complete_worker`."
-                    ),
-                }
-            )
-        self.store.save(ctx)
-
-        def run_frontend() -> None:
-            if ctx.worker_results.get("frontend"):
-                self._write_out("[Agent 02A] Already completed in saved checkpoint; skipping.\n")
-                return
-            result = self._run_worker_loop(
-                tracker=tracker,
-                agent_name="agent_02a",
-                agent_label="Agent 02A:Frontend",
-                system_prompt=AGENT_02A_PROMPT,
-                messages=ctx.agent_02a_messages,
-                workspace=workspace,
-                blocked_prefixes=("backend/", "database/"),
-                expected_terminal_action="complete_worker",
-            )
-            with tracker._lock:
-                ctx.worker_results["frontend"] = result
-                self.store.save(ctx)
-
-        def run_backend() -> None:
-            if not backend_required:
-                skipped = {
-                    "action": "complete_worker",
-                    "worker": "backend",
-                    "activated": False,
-                    "files_created": [],
-                    "notes": "Skipped immediately because BACKEND_REQUIRED=NO.",
-                }
-                with tracker._lock:
-                    ctx.worker_results["backend"] = skipped
-                    self.store.save(ctx)
-                self._write_out(
-                    "[Agent 02B:Backend] BACKEND_REQUIRED=NO -> exited with activated=false.\n"
-                )
-                tracker.record_event(
-                    agent="agent_02b",
-                    event="backend_skipped",
-                    status="ok",
-                    details="BACKEND_REQUIRED=NO",
-                )
-                return
-            if ctx.worker_results.get("backend"):
-                self._write_out("[Agent 02B] Already completed in saved checkpoint; skipping.\n")
-                return
-            result = self._run_worker_loop(
-                tracker=tracker,
-                agent_name="agent_02b",
-                agent_label="Agent 02B:Backend",
-                system_prompt=AGENT_02B_PROMPT,
-                messages=ctx.agent_02b_messages,
-                workspace=workspace,
-                blocked_prefixes=("frontend/",),
-                expected_terminal_action="complete_worker",
-            )
-            with tracker._lock:
-                ctx.worker_results["backend"] = result
-                self.store.save(ctx)
-
+    @staticmethod
+    def _compact_assistant(content: str) -> str:
+        """Replace bulky file contents in stored history by a compact summary."""
         try:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                fut_fe = pool.submit(run_frontend)
-                fut_be = pool.submit(run_backend)
-                fut_fe.result()
-                fut_be.result()
-        except (OllamaError, RuntimeError) as exc:
-            self._fail_run(tracker, agent="stage_2_parallel", reason=str(exc))
-            raise
+            obj = extract_json_action(content)
+        except ValueError:
+            return _short(content, 400)
+        if obj.get("action") in {"write_files", "write_file"}:
+            files = obj.get("files") or [{"path": obj.get("path")}]
+            paths = [str(f.get("path")) for f in files if isinstance(f, dict)]
+            return json.dumps({"action": obj["action"], "files": paths, "note": "contents written (omitted)"})
+        return _short(content, 1500)
 
-        self._transition(
-            tracker,
-            WorkflowPhase.AGENT_03_DEVELOPMENT,
-            agent="orchestrator",
-            reason="Stage 2 parallel frontend/backend workers completed",
-        )
+    def _build_window(self, state: dict[str, Any], ledger_text: str, extra: list[str]) -> list[dict[str, str]]:
+        messages: list[dict[str, str]] = state["messages"]
+        head, rest = messages[0], messages[1:]
+        tail = rest[-self.WINDOW:]
+        window = [dict(head)]
+        for idx, msg in enumerate(tail):
+            m = dict(msg)
+            if m["role"] == "user" and idx < len(tail) - 2:
+                m["content"] = _short(m["content"], 700)
+            window.append(m)
+        suffix = "\n\n".join(x for x in [*extra, ledger_text] if x)
+        if window[-1]["role"] == "user":
+            window[-1]["content"] = f"{window[-1]['content']}\n\n{suffix}"
+        else:
+            window.append({"role": "user", "content": suffix})
+        return window
 
-    def _run_agent_03(self, tracker: ExecutionTracker) -> None:
-        ctx = tracker.context
-        validate_handoff(WorkflowPhase.AGENT_03_DEVELOPMENT, ctx)
-        workspace = self._ensure_project_workspace(ctx)
-
-        self._write_out("\n" + "=" * 60 + "\n")
-        self._write_out("STAGE 3 - AGENT 03: SENIOR FULL-STACK QA & LIVE DELIVERY ENGINEER\n")
-        self._write_out("=" * 60 + "\n")
-        self._write_out(f"[Agent 03] Project directory: {workspace.project_root}\n")
-
-        if not ctx.agent_03_messages:
-            spec = ctx.requirements_spec.strip() or ctx.development_blueprint.strip()
-            worker_summary = json.dumps(ctx.worker_results, indent=2) if ctx.worker_results else "{}"
-            existing_files = json.dumps(workspace.list_files(), indent=2)
-            ctx.agent_03_messages.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"Audit, test, fix, and deploy live `{ctx.application_name}` inside "
-                        f"`{workspace.project_root.name}`.\n\n"
-                        f"Approved Architecture & API Contract (from Agent 01):\n{spec}\n\n"
-                        f"Stage 2 Parallel Worker Reports:\n{worker_summary}\n\n"
-                        f"Current Project Files:\n{existing_files}\n\n"
-                        "Perform your Integration Audit, write README.md (and .env if needed), "
-                        "run tests/build checks, start detached background server(s), verify HTTP 200 "
-                        "health checks, leave servers running live, and emit `complete`."
-                    ),
-                }
-            )
-            self.store.save(ctx)
-
-        try:
-            action_obj = self._run_worker_loop(
-                tracker=tracker,
-                agent_name="agent_03",
-                agent_label="Agent 03:QA&Live",
-                system_prompt=AGENT_03_PROMPT,
-                messages=ctx.agent_03_messages,
-                workspace=workspace,
-                blocked_prefixes=(),
-                expected_terminal_action="complete",
-            )
-        except (OllamaError, RuntimeError) as exc:
-            self._fail_run(tracker, agent="agent_03", reason=str(exc))
-            raise
-
-        report = action_obj.get("report")
-        if not isinstance(report, dict):
-            report = {"application_name": ctx.application_name}
-        report.setdefault("application_name", ctx.application_name)
-        report.setdefault("project_location", str(workspace.project_root))
-        ctx.final_report = report
-
-        self._transition(
-            tracker,
-            WorkflowPhase.FINAL_VALIDATION,
-            agent="agent_03",
-            reason="Agent 03 verified live deployment and requested final validation",
-        )
-        self._transition(
-            tracker,
-            WorkflowPhase.PROJECT_STORAGE,
-            agent="orchestrator",
-            reason=f"Verified project stored at {workspace.project_root}",
-        )
-        self._transition(
-            tracker,
-            WorkflowPhase.FINAL_DELIVERY_REPORT,
-            agent="agent_03",
-            reason="Final live delivery report compiled",
-        )
-        self._transition(
-            tracker,
-            WorkflowPhase.COMPLETED,
-            agent="orchestrator",
-            reason="Multi-agent parallel delivery completed",
-        )
-        self._write_out(format_delivery_report(report) + "\n")
-
-    def _run_worker_loop(
+    def _agent_loop(
         self,
-        tracker: ExecutionTracker,
-        agent_name: str,
-        agent_label: str,
+        agent_id: str,
+        role: str,
+        label: str,
         system_prompt: str,
-        messages: list[dict[str, str]],
-        workspace: ProjectWorkspace,
-        blocked_prefixes: tuple[str, ...],
-        expected_terminal_action: str,
+        state: dict[str, Any],
+        allowed_prefixes: list[str] | None,
+        terminal_actions: set[str],
+        max_steps: int,
+        allow_servers: bool,
+        deliverables: list[str] | None = None,
+        on_delegate: Callable[[dict[str, Any]], str] | None = None,
+        main_thread: bool = False,
     ) -> dict[str, Any]:
-        """Shared JSON tool-execution loop for Agent 02A, Agent 02B, and Agent 03."""
-        ctx = tracker.context
-        consecutive_parse_errors = 0
-        last_action_sig: tuple[str, str, str] | None = None
-        repeat_action_count = 0
+        """Loop-proof JSON tool loop shared by every specialist and the Integrator."""
+        ctx = self.context
+        workspace = self.workspace
+        assert ctx is not None and workspace is not None and self.tracker is not None
+        ledger = state.setdefault("ledger", {})
+        ledger.setdefault("files", {})
+        ledger.setdefault("commands", [])
+        ledger.setdefault("cmd_seen", {})
+        ledger.setdefault("reads", {})
+        ledger.setdefault("fix_allowed", False)
+        ledger.setdefault("bb_seen", len(ctx.blackboard))
+        ledger.setdefault("rejected_completion", False)
+        ledger["pass_start"] = int(ledger.get("step", 0))
+        ledger["idle"] = 0
+        invalid_json = 0
+        rewrite_limit = 3 if allow_servers else 2
 
-        for step in range(1, self.max_build_steps + 1):
-            with tracker._lock:
-                window_messages = (
-                    list(messages)
-                    if len(messages) <= 13
-                    else [messages[0], *messages[-12:]]
-                )
+        while True:
+            step = int(ledger.get("step", 0)) - ledger["pass_start"] + 1
+            if main_thread:
+                self._apply_events()
+                if self._jump is not None:
+                    raise _PhaseJump()
+            self.controller.checkpoint(agent_id)
+
+            if step > max_steps or ledger["idle"] >= 8:
+                reason = "step budget reached" if step > max_steps else "no progress for 8 steps"
+                self._log(label, f"auto-finishing ({reason}); handing over to the next agent")
+                self.tracker.record_event(agent_id, "auto_finish", "warning", reason)
+                return self._auto_result(ledger, reason)
+
+            extra: list[str] = []
+            human = self.controller.take_instructions(agent_id, role)
+            if human:
+                with self._lock:
+                    for text in human:
+                        state["messages"].append({"role": "user", "content": f"HUMAN INSTRUCTION (highest priority): {text}"})
+                ledger["idle"] = 0
+                ledger["fix_allowed"] = True
+                self._log(label, f"received {len(human)} human instruction(s)")
+            new_notes = [b for b in ctx.blackboard[ledger["bb_seen"]:] if b.get("from") != agent_id]
+            ledger["bb_seen"] = len(ctx.blackboard)
+            if new_notes:
+                extra.append("TEAM UPDATES:\n" + "\n".join(f"- {b['from']}: {_short(b['message'], 300)}" for b in new_notes))
+            if ledger["idle"] >= 5:
+                extra.append("You are not making progress. Do something new, or emit your completion action NOW.")
+
+            window = self._build_window(state, self._render_ledger(ledger, step, max_steps), extra)
+            raw = self._llm_json(agent_id, system_prompt, window)
+            with self._lock:
+                ledger["step"] = int(ledger.get("step", 0)) + 1
 
             try:
-                raw_reply = self._call_with_timeout_retry(
-                    tracker,
-                    agent_name,
-                    lambda: self._stream_json_agent_response(
-                        agent_label, system_prompt, window_messages, step=step
-                    ),
-                )
-            except OllamaRepetitionError as exc:
-                raw_reply = truncate_repetition_tail(exc.partial_text)
-                tracker.record_event(
-                    agent=agent_name,
-                    event=f"{agent_name}_repetition_loop",
-                    status="warning",
-                    details=str(exc),
-                )
-
-            with tracker._lock:
-                messages.append({"role": "assistant", "content": raw_reply})
-
-            try:
-                action_obj = extract_json_action(raw_reply)
-                consecutive_parse_errors = 0
-            except (json.JSONDecodeError, ValueError) as exc:
-                consecutive_parse_errors += 1
-                if consecutive_parse_errors >= 3:
-                    raise RuntimeError(
-                        f"{agent_label} failed to produce valid JSON action: {exc}"
-                    ) from exc
-                with tracker._lock:
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                f"Invalid JSON action ({exc}). Respond with ONLY a single valid JSON "
-                                f"object using action write_files, read_file, list_files, run_command, "
-                                f"or {expected_terminal_action}."
-                            ),
-                        }
-                    )
-                    self.store.save(ctx)
+                action_obj = extract_json_action(raw)
+                invalid_json = 0
+            except (ValueError, json.JSONDecodeError) as exc:
+                invalid_json += 1
+                ledger["idle"] += 1
+                self.tracker.record_event(agent_id, "invalid_json", "warning", _short(exc, 200))
+                if invalid_json >= 3:
+                    self._log(label, "could not produce valid JSON 3x; handing over with partial result")
+                    return self._auto_result(ledger, "invalid JSON responses")
+                with self._lock:
+                    state["messages"].append({"role": "assistant", "content": _short(raw, 300)})
+                    state["messages"].append({"role": "user", "content": f"Invalid JSON ({_short(exc, 160)}). Reply with ONE valid JSON action object only."})
                 continue
 
             action = str(action_obj.get("action", "")).strip()
-            target_key = self._action_target_key(action_obj)
-            payload_source = json.dumps(
-                action_obj.get("files", action_obj.get("content", "")),
-                sort_keys=True,
-            )
-            content_hash = hashlib.sha1(payload_source.encode("utf-8")).hexdigest()[:12]
-            action_sig = (action, target_key, content_hash)
+            with self._lock:
+                state["messages"].append({"role": "assistant", "content": self._compact_assistant(raw)})
 
-            if action_sig == last_action_sig:
-                repeat_action_count += 1
+            if action in terminal_actions:
+                if (
+                    not allow_servers
+                    and not ledger["files"]
+                    and not ledger["rejected_completion"]
+                    and deliverables
+                    and not all((workspace.project_root / d).exists() for d in deliverables)
+                ):
+                    ledger["rejected_completion"] = True
+                    feedback = "You have not written any of your deliverables yet. Write them now, then complete."
+                else:
+                    self._log(label, f"#{step} {action}")
+                    return self._make_result(action_obj, ledger)
             else:
-                last_action_sig = action_sig
-                repeat_action_count = 1
-
-            if repeat_action_count >= 5:
-                raise RuntimeError(
-                    f"{agent_label} stuck repeating identical '{action}' action ({target_key})."
+                feedback, progressed = self._execute_action(
+                    action_obj, action, agent_id, label, step, ledger, allowed_prefixes,
+                    allow_servers, rewrite_limit, on_delegate,
                 )
+                ledger["idle"] = 0 if progressed else ledger["idle"] + 1
+            with self._lock:
+                state["messages"].append({"role": "user", "content": feedback})
+            self._checkpoint()
 
-            if repeat_action_count >= 3 and action != expected_terminal_action:
-                self._write_out(
-                    f"[{agent_label} #{step}] Repeated action '{action}' blocked; steering to next step.\n"
-                )
-                tracker.record_event(
-                    agent=agent_name,
-                    event="repeated_action_blocked",
-                    status="warning",
-                    details=f"{action} {target_key}",
-                )
-                with tracker._lock:
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                f"LOOP DETECTED: You repeated '{action}' on '{target_key}' "
-                                f"{repeat_action_count} times. Do NOT repeat this call. "
-                                f"Move to the next file, fix the issue differently, or emit "
-                                f"'{expected_terminal_action}' if done."
-                            ),
-                        }
-                    )
-                    self.store.save(ctx)
-                continue
+    def _make_result(self, action_obj: dict[str, Any], ledger: dict[str, Any]) -> dict[str, Any]:
+        files = action_obj.get("files_created") or list(ledger.get("files", {}))
+        return {
+            "status": "done",
+            "files_created": files if isinstance(files, list) else [str(files)],
+            "interfaces": action_obj.get("interfaces", ""),
+            "notes": action_obj.get("notes", action_obj.get("summary", "")),
+            "report": action_obj.get("report"),
+            "steps": ledger.get("step", 0),
+        }
 
-            if action == expected_terminal_action or (
-                expected_terminal_action == "complete_worker" and action == "complete"
-            ):
-                self._write_out(f"[{agent_label} #{step}] {action} -> done\n")
-                return action_obj
+    def _auto_result(self, ledger: dict[str, Any], reason: str) -> dict[str, Any]:
+        failing = [c for c in ledger.get("commands", []) if c["exit"] != 0][-3:]
+        notes = f"Auto-finished: {reason}."
+        if failing:
+            notes += " Last failing commands: " + "; ".join(f"`{c['cmd']}` (exit {c['exit']})" for c in failing)
+        return {
+            "status": "partial" if ledger.get("files") else "failed",
+            "files_created": list(ledger.get("files", {})),
+            "interfaces": "",
+            "notes": notes,
+            "report": None,
+            "steps": ledger.get("step", 0),
+        }
 
-            tool_feedback = self._execute_tool_action(
-                action_obj=action_obj,
-                workspace=workspace,
-                tracker=tracker,
-                agent_label=agent_label,
-                step=step,
-                blocked_prefixes=blocked_prefixes,
-            )
-            with tracker._lock:
-                messages.append({"role": "user", "content": tool_feedback})
-                self.store.save(ctx)
-
-        raise RuntimeError(
-            f"{agent_label} exceeded max_build_steps ({self.max_build_steps}) without completing."
-        )
-
-    @staticmethod
-    def _action_target_key(action_obj: dict[str, Any]) -> str:
-        if "files" in action_obj and isinstance(action_obj["files"], list):
-            paths = [str(f.get("path", "")) for f in action_obj["files"] if isinstance(f, dict)]
-            return ",".join(paths)
-        return str(action_obj.get("path", action_obj.get("command", "")))
-
-    def _execute_tool_action(
+    def _execute_action(
         self,
         action_obj: dict[str, Any],
-        workspace: ProjectWorkspace,
-        tracker: ExecutionTracker,
-        agent_label: str,
+        action: str,
+        agent_id: str,
+        label: str,
         step: int,
-        blocked_prefixes: tuple[str, ...] = (),
-    ) -> str:
-        action = str(action_obj.get("action", "")).strip()
+        ledger: dict[str, Any],
+        allowed_prefixes: list[str] | None,
+        allow_servers: bool,
+        rewrite_limit: int,
+        on_delegate: Callable[[dict[str, Any]], str] | None,
+    ) -> tuple[str, bool]:
+        """Run one tool action. Returns (feedback_json, made_progress)."""
+        ctx = self.context
+        workspace = self.workspace
+        assert ctx is not None and workspace is not None and self.tracker is not None
         try:
-            if action == "write_files":
+            if action in {"write_files", "write_file"}:
                 files = action_obj.get("files")
-                if not isinstance(files, list) or not files:
-                    raise ValueError("'write_files' requires a non-empty 'files' list.")
-                written = workspace.write_files(files, blocked_prefixes=blocked_prefixes)
-                summary = str(action_obj.get("summary") or f"write {len(written)} files")
-                tracker.add_completed_task(f"[{agent_label}] {summary}")
-                self._write_out(
-                    f"[{agent_label} #{step}] write_files -> {', '.join(written)}\n"
-                )
-                return json.dumps({"ok": True, "written": written})
-
-            if action == "write_file":
-                rel_path = str(action_obj["path"])
-                content = str(action_obj["content"])
-                written = workspace.write_file(
-                    rel_path, content, blocked_prefixes=blocked_prefixes
-                )
-                summary = str(action_obj.get("summary") or f"write {written}")
-                tracker.add_completed_task(f"[{agent_label}] {summary}")
-                self._write_out(f"[{agent_label} #{step}] write_file -> {written}\n")
-                return json.dumps({"ok": True, "written": written})
+                if action == "write_file" or not isinstance(files, list):
+                    files = [{"path": action_obj.get("path"), "content": action_obj.get("content", "")}]
+                results: list[dict[str, str]] = []
+                changed_any = False
+                for entry in files:
+                    if not isinstance(entry, dict) or not entry.get("path"):
+                        results.append({"path": "?", "status": "error: each file needs path and content"})
+                        continue
+                    content = entry.get("content", "")
+                    if not isinstance(content, str):
+                        content = json.dumps(content, indent=2)
+                    try:
+                        rel = workspace.resolve_safe_path(str(entry["path"]), allowed_prefixes=allowed_prefixes)
+                        rel_key = rel.relative_to(workspace.project_root).as_posix()
+                    except ValueError as exc:
+                        results.append({"path": str(entry["path"]), "status": f"rejected: {exc}"})
+                        continue
+                    count = ledger["files"].get(rel_key, 0)
+                    if count >= rewrite_limit and not ledger["fix_allowed"]:
+                        results.append({"path": rel_key, "status": f"rejected: already written {count}x and no check has failed since. It is done - move on or complete."})
+                        continue
+                    _, changed = workspace.write_file_ex(rel_key, content, allowed_prefixes=allowed_prefixes, owner=agent_id)
+                    if changed:
+                        changed_any = True
+                        with self._lock:
+                            ledger["files"][rel_key] = count + 1
+                        results.append({"path": rel_key, "status": "written"})
+                    else:
+                        results.append({"path": rel_key, "status": "unchanged (identical content already on disk)"})
+                if changed_any:
+                    ledger["fix_allowed"] = False
+                    self.tracker.add_completed_task(f"[{label}] {_short(action_obj.get('summary') or 'write files', 120)}")
+                written = [r["path"] for r in results if r["status"] == "written"]
+                self._log(label, f"#{step} write_files -> {', '.join(written) or 'no changes'}")
+                return json.dumps({"ok": changed_any, "results": results}), changed_any
 
             if action == "read_file":
-                rel_path = str(action_obj["path"])
+                rel_path = str(action_obj.get("path", ""))
+                last = ledger["reads"].get(rel_path)
                 content = workspace.read_file(rel_path)
-                self._write_out(f"[{agent_label} #{step}] read_file -> {rel_path}\n")
-                return json.dumps({"ok": True, "path": rel_path, "content": content})
+                digest = hashlib.sha1(content.encode("utf-8", "replace")).hexdigest()[:10]
+                ledger["reads"][rel_path] = {"step": step, "hash": digest}
+                self._log(label, f"#{step} read_file -> {rel_path}")
+                if last and last.get("hash") == digest and step - int(last.get("step", 0)) <= 6:
+                    return json.dumps({"ok": True, "path": rel_path, "note": "You read this exact file recently and it has not changed. Use what you already know and move on."}), False
+                return json.dumps({"ok": True, "path": rel_path, "content": content}), False
 
             if action == "list_files":
                 files = workspace.list_files()
-                self._write_out(
-                    f"[{agent_label} #{step}] list_files ({len(files)} files)\n"
-                )
-                return json.dumps({"ok": True, "files": files})
+                self._log(label, f"#{step} list_files ({len(files)})")
+                return json.dumps({"ok": True, "files": files}), False
+
+            if action == "share":
+                message = str(action_obj.get("message", "")).strip()
+                if not message:
+                    return json.dumps({"ok": False, "error": "'share' needs a message"}), False
+                with self._lock:
+                    ctx.blackboard.append({"from": agent_id, "message": message, "at": time.time()})
+                    ledger["bb_seen"] = len(ctx.blackboard)
+                self._log(label, f"#{step} shared: {_short(message, 120)}")
+                return json.dumps({"ok": True, "shared": True}), True
+
+            if action == "delegate":
+                if on_delegate is None:
+                    return json.dumps({"ok": False, "error": "delegate is only available to the Integrator"}), False
+                return on_delegate(action_obj), True
 
             if action == "run_command":
-                command = str(action_obj["command"])
-                self._write_out(f"[{agent_label} #{step}] run_command -> {command}\n")
-                result = workspace.run_command(command)
-                tracker.record_test_result(
-                    f"[{agent_label}] {command}",
-                    int(result["exit_code"]),
-                    f"{result['stdout']}\n{result['stderr']}".strip(),
-                )
-                if result["exit_code"] == 0:
-                    tracker.add_completed_task(
-                        f"[{agent_label}] "
-                        + str(action_obj.get("summary") or f"command: {command}")
-                    )
-                else:
-                    tracker.add_failed_task(
-                        f"[{agent_label}] command: {command}",
-                        f"Exit {result['exit_code']}: {result['stderr'] or result['stdout']}",
-                    )
-                self._write_out(
-                    f"[{agent_label} #{step}] exit_code={result['exit_code']}\n"
-                )
-                return json.dumps(result)
+                return self._run_command_action(action_obj, label, step, ledger, allow_servers)
 
-            return json.dumps({"ok": False, "error": f"Unknown action: {action}"})
-        except Exception as exc:
-            tracker.add_failed_task(f"[{agent_label}] {action}", str(exc))
-            self._write_out(f"[{agent_label} #{step}] error -> {exc}\n")
-            return json.dumps({"ok": False, "error": str(exc)})
+            return json.dumps({"ok": False, "error": f"Unknown action '{action}'."}), False
+        except Exception as exc:  # noqa: BLE001 - tool errors are fed back, never fatal
+            self.tracker.add_failed_task(f"[{label}] {action}", str(exc))
+            self._log(label, f"#{step} {action} error -> {_short(exc, 160)}")
+            return json.dumps({"ok": False, "error": str(exc)}), False
+
+    def _run_command_action(
+        self,
+        action_obj: dict[str, Any],
+        label: str,
+        step: int,
+        ledger: dict[str, Any],
+        allow_servers: bool,
+    ) -> tuple[str, bool]:
+        workspace = self.workspace
+        assert workspace is not None and self.tracker is not None
+        command = str(action_obj.get("command", "")).strip()
+        if not command:
+            return json.dumps({"ok": False, "error": "'run_command' needs a command"}), False
+        backgrounded = bool(re.search(r"(?<!&)&\s*$", command))
+        if looks_like_server_command(command) and not backgrounded:
+            if not allow_servers:
+                return json.dumps({"ok": False, "error": "Starting servers/watchers is not allowed for build agents (it would block). The Integrator launches the app. Use build/lint/test commands instead."}), False
+            slug = re.sub(r"[^a-z0-9]+", "-", command.lower())[:30].strip("-") or "server"
+            command = f"nohup {command} > logs/{slug}.log 2>&1 &"
+        total_writes = sum(ledger["files"].values())
+        seen = ledger["cmd_seen"].get(command)
+        if seen and seen["writes"] == total_writes and not backgrounded:
+            return json.dumps({"ok": False, "note": f"You already ran this exact command and no files changed since (exit {seen['exit']}). Do not repeat it: change the code, try a different check, or finish."}), False
+        self._log(label, f"#{step} run_command -> {_short(command, 140)}")
+        long_running = bool(re.search(r"(?i)\b(install|ci|build|test|pytest|compile)\b", command))
+        result = workspace.run_command(command, timeout=600.0 if long_running else 180.0)
+        exit_code = int(result.get("exit_code", -1))
+        with self._lock:
+            ledger["cmd_seen"][command] = {"exit": exit_code, "writes": total_writes}
+            ledger["commands"].append({"cmd": command, "exit": exit_code, "step": step})
+            if exit_code != 0:
+                ledger["fix_allowed"] = True
+        output = f"{result.get('stdout', '')}\n{result.get('stderr', '')}".strip()
+        self.tracker.record_test_result(f"[{label}] {command}", exit_code, output)
+        self._log(label, f"#{step} exit_code={exit_code}")
+        feedback = {
+            "command": command,
+            "exit_code": exit_code,
+            "stdout": _tail(result.get("stdout"), 2500),
+            "stderr": _tail(result.get("stderr"), 2500),
+        }
+        if "pid" in result:
+            feedback["pid"] = result["pid"]
+            feedback["log_file"] = result.get("log_file")
+        return json.dumps(feedback), True
+
+    # ==================================================================== INTEGRATION
+    def _run_integration(self) -> bool:
+        ctx = self.context
+        assert ctx is not None
+        workspace = self._ensure_workspace()
+        self._banner("INTEGRATOR: ASSEMBLY, QA & LIVE DELIVERY")
+        state = {"messages": ctx.integrator_messages, "ledger": ctx.integrator_ledger}
+        fresh = [t for t in ctx.tasks if not t.get("integrated")]
+        if not ctx.integrator_messages:
+            ctx.integrator_messages.append({"role": "user", "content": self._integrator_brief(workspace)})
+        elif fresh:
+            ctx.integrator_messages.append(
+                {
+                    "role": "user",
+                    "content": "The team completed additional work since your last pass:\n"
+                    + self._task_report_lines(fresh)
+                    + "\nRe-audit the affected integration points, re-run checks, relaunch if needed, then emit complete.",
+                }
+            )
+        ctx.integrator_ledger = state["ledger"]
+        try:
+            result = self._agent_loop(
+                agent_id="integrator",
+                role="integrator",
+                label="Integrator",
+                system_prompt=INTEGRATOR_PROMPT,
+                state=state,
+                allowed_prefixes=None,
+                terminal_actions={"complete"},
+                max_steps=self.max_integration_steps,
+                allow_servers=True,
+                on_delegate=self._delegate,
+                main_thread=True,
+            )
+        except _PhaseJump:
+            return False
+        report = result.get("report") if isinstance(result.get("report"), dict) else None
+        if report is None:
+            report = {
+                "status": "PARTIAL",
+                "remaining_issues": [result.get("notes", "Integrator did not emit a report.")],
+            }
+        report.setdefault("application_name", ctx.application_name)
+        report.setdefault("project_location", str(workspace.project_root))
+        report["agents"] = [f"{t['id']} [{t['role']}] {t['title']}: {t['status']}" for t in ctx.tasks]
+        with self._lock:
+            ctx.final_report = report
+            for task in ctx.tasks:
+                task["integrated"] = True
+        self._checkpoint(force=True)
+        return True
+
+    def _task_report_lines(self, tasks: list[dict[str, Any]]) -> str:
+        lines = []
+        for t in tasks:
+            res = t.get("result") or {}
+            lines.append(
+                f"- {t['id']} [{t['role']}] {t['title']} -> {t['status'].upper()}; files: "
+                f"{_short(res.get('files_created', []), 500)}; interfaces: {_short(res.get('interfaces', ''), 400)}; "
+                f"notes: {_short(res.get('notes', ''), 400)}"
+            )
+        return "\n".join(lines)
+
+    def _integrator_brief(self, workspace: ProjectWorkspace) -> str:
+        ctx = self.context
+        assert ctx is not None
+        board = "\n".join(f"- {b['from']}: {_short(b['message'], 300)}" for b in ctx.blackboard[-12:])
+        updates = "\n".join(f"- {u['text']}" for u in ctx.requirement_updates)
+        return (
+            f"Integrate, test and launch `{ctx.application_name}` (project root = current directory).\n\n"
+            f"SPECIALIST REPORTS:\n{self._task_report_lines(ctx.tasks)}\n\n"
+            + (f"TEAM NOTES:\n{board}\n\n" if board else "")
+            + (f"REQUIREMENT UPDATES DURING THE RUN:\n{updates}\n\n" if updates else "")
+            + f"PROJECT FILES: {workspace.list_files(limit=200)}\n\n"
+            f"SPECIFICATION:\n{_short(ctx.requirements_spec, 12000)}\n\n"
+            "Work through your checklist. Respond with one JSON action."
+        )
+
+    def _delegate(self, action_obj: dict[str, Any]) -> str:
+        ctx = self.context
+        assert ctx is not None
+        if ctx.integrator_delegations >= 3:
+            return json.dumps({"ok": False, "error": "Delegation limit reached; fix remaining issues yourself."})
+        new_tasks, notes = validate_plan(
+            action_obj.get("tasks"), bool(ctx.backend_required), ctx.application_name,
+            max_tasks=4, id_prefix="F", existing=ctx.tasks, origin="integrator",
+        )
+        if not new_tasks:
+            return json.dumps({"ok": False, "error": "No valid tasks to delegate (need title, role, scope, description)."})
+        with self._lock:
+            ctx.integrator_delegations += 1
+            ctx.tasks.extend(new_tasks)
+        ids = {t["id"] for t in new_tasks}
+        self._log("Integrator", f"delegating {len(ids)} task(s) to new parallel specialists: {sorted(ids)}")
+        self._run_build(only_ids=ids)
+        summary = [
+            {"id": t["id"], "status": t["status"], "files": (t.get("result") or {}).get("files_created", []),
+             "notes": _short((t.get("result") or {}).get("notes", ""), 300)}
+            for t in new_tasks
+        ]
+        return json.dumps({"ok": True, "delegated_results": summary, "plan_notes": notes})
+
+    # ==================================================================== human steering
+    def _poll_control_file(self) -> None:
+        ctx = self.context
+        if ctx is None or self.console is None:
+            return
+        path = self.store.control_path(ctx.run_id)
+        try:
+            if not path.is_file() or path.stat().st_size <= self._control_offset:
+                return
+            with open(path, "r", encoding="utf-8") as fh:
+                fh.seek(self._control_offset)
+                data = fh.read()
+                self._control_offset = fh.tell()
+        except OSError:
+            return
+        for line in data.splitlines():
+            if line.strip():
+                self.console.handle_line(line.strip(), source="control-file")
+
+    def _apply_events(self) -> None:
+        self._poll_control_file()
+        for event in self.controller.drain_events():
+            try:
+                if event.kind == "req":
+                    self.apply_requirement_update(event.text)
+                elif event.kind == "assign":
+                    self.assign(event.target, event.text)
+                elif event.kind == "restart":
+                    self.restart(event.target)
+                elif event.kind == "spawn":
+                    self.spawn(event.target, event.text, event.data.get("scope"))
+            except (RunStopped, KeyboardInterrupt):
+                raise
+            except OllamaCancelledError:
+                raise RunStopped("Run stopped by user.")
+            except Exception as exc:  # noqa: BLE001 - steering must never crash the run
+                self._log("Orchestrator", f"could not apply /{event.kind}: {exc}")
+
+    def _record_human(self, kind: str, target: str, text: str) -> None:
+        ctx = self.context
+        if ctx is None or self.tracker is None:
+            return
+        with self._lock:
+            ctx.human_instructions.append({"kind": kind, "target": target, "text": text, "phase": ctx.phase.value, "at": time.time()})
+        self.tracker.record_event("user", f"human_{kind}", "ok", f"{target}: {_short(text, 300)}")
+
+    def apply_requirement_update(self, change: str) -> None:
+        """IncepteoAI revises the spec, the Planner adds/reopens tasks; the flow continues."""
+        ctx = self.context
+        assert ctx is not None and self.tracker is not None
+        change = change.strip()
+        if not change:
+            return
+        self._record_human("requirement_update", INCEPTEO_NAME, change)
+        with self._lock:
+            ctx.requirement_updates.append({"text": change, "phase": ctx.phase.value, "applied": False})
+        if ctx.phase in {P.USER_PROMPT, P.INCEPTION} or not ctx.requirements_spec.strip():
+            self._log(INCEPTEO_NAME, "requirement noted; it will be part of the specification")
+            return
+        self._log(INCEPTEO_NAME, f"updating the specification: {_short(change, 160)}")
+        try:
+            new_spec = self.incepteo.revise_spec(
+                ctx.requirements_spec, change, should_stop=lambda: self.controller.stopped
+            )
+        except OllamaCancelledError:
+            raise
+        except OllamaError as exc:
+            self._log(INCEPTEO_NAME, f"spec revision via LLM failed ({_short(exc, 100)}); recording the change directly")
+            new_spec = append_requirement_update(ctx.requirements_spec, change)
+        app_name = ctx.application_name
+        self._set_spec(new_spec)
+        ctx.application_name = app_name  # never move the project mid-run
+        with self._lock:
+            ctx.requirement_updates[-1]["applied"] = True
+        if ctx.phase == P.PLANNING or not ctx.tasks:
+            return  # planning (re)runs with the new spec
+        added, reopened = self._plan_delta(change)
+        self.controller.post_instruction(
+            "*",
+            f"REQUIREMENTS UPDATED by the user: {change}. Adjust your remaining work if it is "
+            "affected; do not redo unaffected work.",
+        )
+        self._log(INCEPTEO_NAME, f"change applied -> {len(added)} new agent task(s), {len(reopened)} reopened; flow continues")
+        if ctx.phase in {P.INTEGRATION, P.COMPLETED}:
+            self._jump = P.BUILD
+
+    def _plan_delta(self, change: str) -> tuple[list[str], list[str]]:
+        ctx = self.context
+        assert ctx is not None
+        current = [
+            {"id": t["id"], "title": t["title"], "role": t["role"], "scope": t["scope"], "status": t["status"]}
+            for t in ctx.tasks
+        ]
+        msg = (
+            f"REQUIREMENT CHANGE:\n{change}\n\nCURRENT TASKS:\n{json.dumps(current)}\n\n"
+            f"UPDATED SPECIFICATION:\n{_short(ctx.requirements_spec, 10000)}"
+        )
+        new_tasks: list[dict[str, Any]] = []
+        reopened: list[str] = []
+        try:
+            raw = self._llm_json("planner", PLANNER_DELTA_PROMPT, [{"role": "user", "content": msg}])
+            parsed = extract_json_object(raw)
+            new_tasks, _ = validate_plan(
+                parsed.get("new_tasks", []), bool(ctx.backend_required), ctx.application_name,
+                max_tasks=6, id_prefix="U", existing=ctx.tasks, origin="requirement_update",
+            )
+            for item in parsed.get("reopen", []) or []:
+                if isinstance(item, dict) and ctx.task(str(item.get("id"))):
+                    self.assign(str(item["id"]), str(item.get("instruction") or change), record=False)
+                    reopened.append(str(item["id"]))
+        except (ValueError, OllamaError) as exc:
+            if isinstance(exc, OllamaCancelledError):
+                raise
+            self._log("Planner", f"delta planning failed ({_short(exc, 100)}); spawning one update agent")
+        if not new_tasks and not reopened:
+            new_tasks, _ = validate_plan(
+                [{"title": f"Apply requirement update: {_short(change, 60)}", "role": "fullstack",
+                  "scope": ["frontend/", "backend/", "database/", "tests/"] if ctx.backend_required else ["frontend/", "tests/"],
+                  "description": f"Implement this requirement change across the codebase: {change}. Read the relevant files first and change only what is needed."}],
+                bool(ctx.backend_required), ctx.application_name, max_tasks=1, id_prefix="U",
+                existing=ctx.tasks, origin="requirement_update",
+            )
+        with self._lock:
+            ctx.tasks.extend(new_tasks)
+        for t in new_tasks:
+            self._log("Planner", f"+ {t['id']} [{t['role']}] {t['title']} (deps: {t['depends_on'] or 'none'})")
+        self._checkpoint(force=True)
+        return [t["id"] for t in new_tasks], reopened
+
+    def _match_tasks(self, target: str) -> list[dict[str, Any]]:
+        ctx = self.context
+        assert ctx is not None
+        t = target.strip().lower()
+        exact = [x for x in ctx.tasks if x["id"].lower() == t]
+        if exact:
+            return exact
+        return [x for x in ctx.tasks if x["role"].lower() == t] or [
+            x for x in ctx.tasks if t and t in x["role"].lower()
+        ]
+
+    def assign(self, target: str, text: str, record: bool = True) -> None:
+        """Send an instruction straight to an agent; reopens finished work or spawns an agent."""
+        ctx = self.context
+        assert ctx is not None
+        key = target.strip().lower()
+        if record:
+            self._record_human("assign", target, text)
+        if key in {"incepteo", "incepteoai", "ba", "requirements"}:
+            self.apply_requirement_update(text)
+            return
+        if key in {"integrator", "qa", "delivery"}:
+            self.controller.post_instruction("integrator", text)
+            self._log("Orchestrator", "instruction queued for the Integrator")
+            if ctx.phase == P.COMPLETED:
+                self._jump = P.INTEGRATION
+            return
+        if key in {"*", "all", "team"}:
+            self.controller.post_instruction("*", text)
+            self._log("Orchestrator", "instruction broadcast to every active agent")
+            return
+        matches = self._match_tasks(key)
+        if not matches:
+            self.spawn(key, text)
+            return
+        for task in matches:
+            if task["status"] == "running":
+                self.controller.post_instruction(task["id"], text)
+                self._log(f"{task['id']}:{task['role']}", "instruction delivered to the running agent")
+            elif task["status"] == "pending":
+                with self._lock:
+                    if task["messages"]:
+                        task["messages"].append({"role": "user", "content": f"HUMAN INSTRUCTION (highest priority): {text}"})
+                    else:
+                        task["description"] += f"\n\nHUMAN INSTRUCTION (highest priority): {text}"
+                self._log(f"{task['id']}:{task['role']}", "instruction attached to the queued task")
+            else:
+                with self._lock:
+                    task["status"] = "pending"
+                    task["attempts"] = 0
+                    task.pop("integrated", None)
+                    if task["messages"]:
+                        task["messages"].append({"role": "user", "content": f"HUMAN INSTRUCTION (highest priority): {text}\nYour task is reopened. Apply this change, then complete again."})
+                    else:
+                        task["description"] += f"\n\nHUMAN INSTRUCTION (highest priority): {text}"
+                    task.setdefault("ledger", {})["fix_allowed"] = True
+                self._log(f"{task['id']}:{task['role']}", "reopened with the new instruction")
+                if ctx.phase in {P.INTEGRATION, P.COMPLETED}:
+                    self._jump = P.BUILD
+        self._checkpoint(force=True)
+
+    def spawn(self, role: str, text: str, scope: list[str] | None = None) -> str:
+        """Dynamically spin up an additional specialist agent."""
+        ctx = self.context
+        assert ctx is not None
+        self._record_human("spawn", role, text)
+        raw_scope = scope or (["frontend/", "backend/", "database/", "tests/", "docs/", "scripts/"])
+        tasks, _ = validate_plan(
+            [{"title": _short(text, 70), "role": role or "fullstack", "scope": raw_scope, "description": text}],
+            bool(ctx.backend_required), ctx.application_name, max_tasks=1, id_prefix="H",
+            existing=ctx.tasks, origin="human",
+        )
+        if not tasks:
+            return ""
+        with self._lock:
+            ctx.tasks.extend(tasks)
+        task = tasks[0]
+        self._log("Orchestrator", f"spawned new agent {task['id']} [{task['role']}] (deps: {task['depends_on'] or 'none'})")
+        if ctx.phase in {P.INTEGRATION, P.COMPLETED}:
+            self._jump = P.BUILD
+        self._checkpoint(force=True)
+        return task["id"]
+
+    def restart(self, target: str) -> None:
+        """Restart a task (and re-verify its dependents) or a whole phase from its checkpoint."""
+        ctx = self.context
+        assert ctx is not None
+        key = target.strip().lower()
+        self._record_human("restart", target, "")
+        phase_map = {
+            "inception": P.INCEPTION, "incepteo": P.INCEPTION, "incepteoai": P.INCEPTION, "spec": P.INCEPTION,
+            "planning": P.PLANNING, "plan": P.PLANNING, "planner": P.PLANNING,
+            "build": P.BUILD, "integration": P.INTEGRATION, "integrator": P.INTEGRATION, "qa": P.INTEGRATION,
+        }
+        if key in phase_map:
+            phase = phase_map[key]
+            for tid in list(self._running_ids):
+                self.controller.cancel(tid)
+            with self._lock:
+                if phase == P.INCEPTION:
+                    if ctx.requirements_spec:
+                        ctx.spec_history.append(ctx.requirements_spec)
+                    ctx.requirements_spec = ""
+                    for update in ctx.requirement_updates:
+                        update["applied"] = False  # fold every update into the new spec
+                if phase == P.BUILD:
+                    for task in ctx.tasks:
+                        task["restart_requested"] = task["status"] == "running"
+                        if task["status"] != "running":
+                            self._reset_task(task, fresh=True)
+                if phase == P.INTEGRATION:
+                    ctx.integrator_messages = []
+                    ctx.integrator_ledger = {}
+            self._jump = phase
+            self._log("Orchestrator", f"restarting from the {phase.value} checkpoint")
+            return
+        matches = self._match_tasks(key)
+        if not matches:
+            self._log("Orchestrator", f"unknown restart target '{target}' (use a task id, role, or phase)")
+            return
+        for task in matches:
+            with self._lock:
+                if task["status"] == "running":
+                    task["restart_requested"] = True
+                    self.controller.cancel(task["id"])
+                else:
+                    self._reset_task(task, fresh=True)
+                for dep_id in dependents_of(ctx.tasks, task["id"]):
+                    dep = ctx.task(dep_id)
+                    if dep and dep["status"] in TERMINAL_TASK_STATES:
+                        dep["status"] = "pending"
+                        dep["attempts"] = 0
+                        if dep["messages"]:
+                            dep["messages"].append({"role": "user", "content": f"Upstream task {task['id']} was rebuilt. Re-verify your files against it, fix anything affected, then complete."})
+                        dep.setdefault("ledger", {})["fix_allowed"] = True
+            self._log(f"{task['id']}:{task['role']}", "restart requested (dependents will re-verify)")
+        if ctx.phase in {P.INTEGRATION, P.COMPLETED}:
+            self._jump = P.BUILD
+        self._checkpoint(force=True)
+
+    # ==================================================================== status
+    def status_text(self) -> str:
+        ctx = self.context
+        if ctx is None:
+            return "No active run."
+        state = "PAUSED" if self.controller.paused else ("STOPPING" if self.controller.stopped else "RUNNING")
+        lines = [
+            f"Run {ctx.run_id} | app={ctx.application_name or '?'} | phase={ctx.phase.value} | {state}"
+            + (f" ({self.controller.pause_reason})" if self.controller.paused else "")
+        ]
+        for t in ctx.tasks:
+            ledger = t.get("ledger") or {}
+            lines.append(
+                f"  {t['id']:<4} {t['status']:<9} [{t['role']}] {_short(t['title'], 60)}"
+                f"  files={len(ledger.get('files', {}))} steps={ledger.get('step', 0)}"
+            )
+        if ctx.phase == P.INTEGRATION:
+            lines.append(f"  Integrator steps={ctx.integrator_ledger.get('step', 0)}")
+        if ctx.blackboard:
+            lines.append(f"  Latest team note: {ctx.blackboard[-1]['from']}: {_short(ctx.blackboard[-1]['message'], 120)}")
+        return "\n".join(lines)

@@ -3,6 +3,7 @@
 from src.agents.llm.ollama_client import (
     DEFAULT_OLLAMA_OPTIONS,
     DEFAULT_OLLAMA_TIMEOUT,
+    OllamaCancelledError,
     OllamaClient,
     OllamaError,
     OllamaRepetitionError,
@@ -14,6 +15,7 @@ from src.agents.llm.ollama_client import (
 __all__ = [
     "DEFAULT_OLLAMA_OPTIONS",
     "DEFAULT_OLLAMA_TIMEOUT",
+    "OllamaCancelledError",
     "OllamaClient",
     "OllamaError",
     "OllamaRepetitionError",

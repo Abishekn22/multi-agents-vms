@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -21,23 +22,48 @@ def utc_now_iso() -> str:
 
 
 class WorkflowPhase(str, Enum):
-    """Authorized phases of the three-agent software development workflow."""
+    """Phases of the continuous, autonomous multi-agent delivery workflow.
+
+    There is no approval gate: INCEPTION -> PLANNING -> BUILD -> INTEGRATION -> COMPLETED
+    runs end-to-end. Humans steer the run without blocking it (pause/stop/inject/assign),
+    and STOPPED is a resumable checkpoint rather than a failure.
+    """
 
     USER_PROMPT = "USER_PROMPT"
-    AGENT_01_REQUIREMENTS = "AGENT_01_REQUIREMENTS"
-    AGENT_01_CLARIFICATION = "AGENT_01_CLARIFICATION"
-    REQUIREMENTS_SPEC = "REQUIREMENTS_SPEC"
-    AGENT_02_PLANNING = "AGENT_02_PLANNING"
-    DEVELOPMENT_BLUEPRINT = "DEVELOPMENT_BLUEPRINT"
-    USER_APPROVAL_GATE = "USER_APPROVAL_GATE"
-    AGENT_02_REVISES_PLAN = "AGENT_02_REVISES_PLAN"
-    STAGE_2_PARALLEL_BUILD = "STAGE_2_PARALLEL_BUILD"
-    AGENT_03_DEVELOPMENT = "AGENT_03_DEVELOPMENT"
-    FINAL_VALIDATION = "FINAL_VALIDATION"
-    PROJECT_STORAGE = "PROJECT_STORAGE"
-    FINAL_DELIVERY_REPORT = "FINAL_DELIVERY_REPORT"
+    INCEPTION = "INCEPTION"
+    PLANNING = "PLANNING"
+    BUILD = "BUILD"
+    INTEGRATION = "INTEGRATION"
     COMPLETED = "COMPLETED"
+    STOPPED = "STOPPED"
     FAILED = "FAILED"
+
+
+# Phases written by the previous fixed 3-agent pipeline, mapped onto the new flow so old
+# checkpoints under data/runs/ can still be resumed.
+LEGACY_PHASE_MAP: dict[str, WorkflowPhase] = {
+    "AGENT_01_REQUIREMENTS": WorkflowPhase.INCEPTION,
+    "AGENT_01_CLARIFICATION": WorkflowPhase.INCEPTION,
+    "REQUIREMENTS_SPEC": WorkflowPhase.PLANNING,
+    "AGENT_02_PLANNING": WorkflowPhase.PLANNING,
+    "DEVELOPMENT_BLUEPRINT": WorkflowPhase.PLANNING,
+    "USER_APPROVAL_GATE": WorkflowPhase.PLANNING,
+    "AGENT_02_REVISES_PLAN": WorkflowPhase.PLANNING,
+    "STAGE_2_PARALLEL_BUILD": WorkflowPhase.PLANNING,
+    "AGENT_03_DEVELOPMENT": WorkflowPhase.INTEGRATION,
+    "FINAL_VALIDATION": WorkflowPhase.INTEGRATION,
+    "PROJECT_STORAGE": WorkflowPhase.INTEGRATION,
+    "FINAL_DELIVERY_REPORT": WorkflowPhase.INTEGRATION,
+}
+
+TERMINAL_TASK_STATES = {"done", "partial", "failed", "cancelled"}
+
+
+def parse_phase(value: str) -> WorkflowPhase:
+    try:
+        return WorkflowPhase(value)
+    except ValueError:
+        return LEGACY_PHASE_MAP.get(str(value), WorkflowPhase.INCEPTION)
 
 
 @dataclass
@@ -48,18 +74,25 @@ class ProjectContext:
     model: str
     user_prompt: str
     phase: WorkflowPhase = WorkflowPhase.USER_PROMPT
-    clarifications: list[dict[str, str]] = field(default_factory=list)
+    # IncepteoAI (entry / business-analyst agent)
+    chat_history: list[dict[str, str]] = field(default_factory=list)
     requirements_spec: str = ""
+    spec_history: list[str] = field(default_factory=list)
+    requirement_updates: list[dict[str, Any]] = field(default_factory=list)
     backend_required: bool | None = None
-    development_blueprint: str = ""
-    blueprint_revisions: list[str] = field(default_factory=list)
-    blueprint_approved: bool = False
     application_name: str = ""
     project_path: str = ""
-    agent_02a_messages: list[dict[str, str]] = field(default_factory=list)
-    agent_02b_messages: list[dict[str, str]] = field(default_factory=list)
-    worker_results: dict[str, Any] = field(default_factory=dict)
-    agent_03_messages: list[dict[str, str]] = field(default_factory=list)
+    # Dynamic task graph (planner output + runtime state of every spawned agent)
+    tasks: list[dict[str, Any]] = field(default_factory=list)
+    plan_version: int = 0
+    blackboard: list[dict[str, Any]] = field(default_factory=list)
+    # Integrator (QA, integration and live delivery)
+    integrator_messages: list[dict[str, str]] = field(default_factory=list)
+    integrator_ledger: dict[str, Any] = field(default_factory=dict)
+    integrator_delegations: int = 0
+    # Human-in-the-loop audit trail and checkpoint information
+    human_instructions: list[dict[str, Any]] = field(default_factory=list)
+    stopped_from: str = ""
     completed_tasks: list[str] = field(default_factory=list)
     pending_tasks: list[str] = field(default_factory=list)
     failed_tasks: list[str] = field(default_factory=list)
@@ -81,6 +114,12 @@ class ProjectContext:
             user_prompt=user_prompt,
         )
 
+    def task(self, task_id: str) -> dict[str, Any] | None:
+        for item in self.tasks:
+            if item.get("id") == task_id:
+                return item
+        return None
+
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["phase"] = self.phase.value
@@ -89,12 +128,23 @@ class ProjectContext:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProjectContext":
         copied = dict(data)
-        copied["phase"] = WorkflowPhase(copied["phase"])
-        return cls(**copied)
+        legacy_phase = str(copied.get("phase", "USER_PROMPT"))
+        copied["phase"] = parse_phase(legacy_phase)
+        # Migrate old 3-agent checkpoints.
+        if not copied.get("requirements_spec") and copied.get("development_blueprint"):
+            copied["requirements_spec"] = copied["development_blueprint"]
+        if not copied.get("integrator_messages") and copied.get("agent_03_messages"):
+            copied["integrator_messages"] = copied["agent_03_messages"]
+        if copied["phase"] == WorkflowPhase.FAILED:
+            copied.setdefault("stopped_from", "")
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in copied.items() if k in known})
 
 
 class RunStore:
     """Persists and loads ProjectContext checkpoints in JSON files (thread-safe)."""
+
+    CONTROL_SUFFIX = ".control"
 
     def __init__(self, runs_dir: Path = DEFAULT_RUNS_DIR) -> None:
         self.runs_dir = Path(runs_dir)
@@ -104,15 +154,35 @@ class RunStore:
         safe_id = Path(run_id).name
         return self.runs_dir / f"{safe_id}.json"
 
+    def control_path(self, run_id: str) -> Path:
+        """Append-only command file other terminals can write to steer a live run."""
+        return self.runs_dir / f"{Path(run_id).name}{self.CONTROL_SUFFIX}"
+
+    def append_control(self, run_id: str, line: str) -> Path:
+        with self._lock:
+            self.runs_dir.mkdir(parents=True, exist_ok=True)
+            path = self.control_path(run_id)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(line.replace("\n", " ").strip() + "\n")
+            return path
+
     def save(self, context: ProjectContext) -> Path:
         with self._lock:
             self.runs_dir.mkdir(parents=True, exist_ok=True)
             context.updated_at = utc_now_iso()
             target = self.path_for(context.run_id)
             tmp = target.with_name(f".{target.stem}.{uuid.uuid4().hex}.tmp")
-            payload = json.dumps(context.to_dict(), indent=2, ensure_ascii=False)
+            payload = json.dumps(context.to_dict(), indent=2, ensure_ascii=False, default=str)
             tmp.write_text(payload, encoding="utf-8")
-            tmp.replace(target)
+            for attempt in range(5):
+                try:
+                    tmp.replace(target)
+                    break
+                except PermissionError:
+                    # Windows: target briefly locked by an editor/antivirus -> retry quickly.
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
             return target
 
     def load(self, run_id: str) -> ProjectContext:
@@ -132,7 +202,7 @@ class RunStore:
                 summaries.append(
                     {
                         "run_id": str(raw.get("run_id", path.stem)),
-                        "phase": str(raw.get("phase", "")),
+                        "phase": parse_phase(str(raw.get("phase", ""))).value,
                         "model": str(raw.get("model", "")),
                         "application_name": str(raw.get("application_name", "")),
                         "updated_at": str(raw.get("updated_at", "")),

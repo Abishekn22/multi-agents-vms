@@ -8,15 +8,32 @@ import re
 import urllib.error
 import urllib.request
 from collections import deque
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
 DEFAULT_OLLAMA_TIMEOUT = 600.0
+
+
+def _resolve_num_ctx() -> int:
+    """Context window for every request.
+
+    Ollama's built-in default (2k-4k tokens) silently truncates long system prompts and
+    specifications, which makes agents "forget" earlier work and re-do it in loops.
+    Override with OLLAMA_NUM_CTX if your GPU/RAM needs a smaller value.
+    """
+    raw = os.environ.get("OLLAMA_NUM_CTX", "").strip()
+    try:
+        return max(2048, int(raw)) if raw else 8192
+    except ValueError:
+        return 8192
+
+
 DEFAULT_OLLAMA_OPTIONS: dict[str, Any] = {
     "repeat_penalty": 1.15,
     "repeat_last_n": 128,
-    "num_predict": 4096,
+    "num_predict": 8192,
+    "num_ctx": _resolve_num_ctx(),
 }
 
 _UNSET: Any = object()
@@ -27,6 +44,10 @@ _PUNCT_ONLY_RE = re.compile(r"^[\s`*_=\-|+~#.,:;()\[\]{}]+$")
 
 class OllamaError(RuntimeError):
     """Raised when communication with the Ollama server fails."""
+
+
+class OllamaCancelledError(OllamaError):
+    """Raised when a caller-supplied stop signal aborts an in-flight generation."""
 
 
 class OllamaRepetitionError(OllamaError):
@@ -76,11 +97,13 @@ class RepetitionGuard:
         window_size: int = 16,
         max_window_repeats: int = 8,
         max_chars: int = 32000,
+        inline_check: bool = True,
     ) -> None:
         self.max_consecutive_lines = max_consecutive_lines
         self.window_size = window_size
         self.max_window_repeats = max_window_repeats
         self.max_chars = max_chars
+        self.inline_check = inline_check
         self._buffer = ""
         self._recent_lines: deque[str] = deque(maxlen=window_size)
         self._last_line = ""
@@ -104,8 +127,10 @@ class RepetitionGuard:
             if reason:
                 return reason
 
-        # Also catch single-line inline repetition loops without newlines.
-        if len(self._buffer) >= 300:
+        # Also catch single-line inline repetition loops without newlines. Disabled for
+        # JSON-mode tool calls: escaped source code (e.g. a keypad of similar buttons)
+        # legitimately repeats short substrings and must not be cut off.
+        if self.inline_check and len(self._buffer) >= 300:
             tail = self._buffer[-300:]
             for unit_len in (25, 40, 60):
                 unit = tail[-unit_len:]
@@ -242,16 +267,21 @@ class OllamaClient:
         messages: list[dict[str, str]],
         stream: bool,
         options: dict[str, Any] | None = None,
+        response_format: str | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         merged_options = dict(DEFAULT_OLLAMA_OPTIONS)
         if options:
             merged_options.update(options)
-        return {
+        payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "stream": stream,
             "options": merged_options,
         }
+        if response_format:
+            # Ollama constrained decoding: guarantees syntactically valid JSON output.
+            payload["format"] = response_format
+        return payload
 
     def chat_stream(
         self,
@@ -259,13 +289,30 @@ class OllamaClient:
         messages: list[dict[str, str]],
         options: dict[str, Any] | None = None,
         detect_repetition: bool = True,
+        response_format: str | dict[str, Any] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        max_output_chars: int = 32000,
     ) -> Iterator[str]:
-        """Stream assistant response text chunks from /api/chat with loop protection."""
-        payload = self._build_chat_payload(model, messages, stream=True, options=options)
-        guard = RepetitionGuard() if detect_repetition else None
+        """Stream assistant response text chunks from /api/chat with loop protection.
+
+        ``should_stop`` is polled for every received chunk so a human stop/cancel takes
+        effect mid-generation instead of waiting for the model to finish.
+        """
+        payload = self._build_chat_payload(
+            model, messages, stream=True, options=options, response_format=response_format
+        )
+        guard = (
+            RepetitionGuard(max_chars=max_output_chars, inline_check=not response_format)
+            if detect_repetition
+            else None
+        )
         try:
             with self._open("/api/chat", payload=payload) as response:
                 for raw_line in response:
+                    if should_stop is not None and should_stop():
+                        raise OllamaCancelledError(
+                            "Generation cancelled by controller.",
+                        )
                     line = raw_line.decode("utf-8").strip()
                     if not line:
                         continue
@@ -306,9 +353,12 @@ class OllamaClient:
         messages: list[dict[str, str]],
         options: dict[str, Any] | None = None,
         detect_repetition: bool = True,
+        response_format: str | dict[str, Any] | None = None,
     ) -> str:
         """Send a non-streaming /api/chat request and return the full reply."""
-        payload = self._build_chat_payload(model, messages, stream=False, options=options)
+        payload = self._build_chat_payload(
+            model, messages, stream=False, options=options, response_format=response_format
+        )
         try:
             with self._open("/api/chat", payload=payload) as response:
                 raw = response.read().decode("utf-8")

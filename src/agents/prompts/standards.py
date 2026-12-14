@@ -1,25 +1,21 @@
-"""Global engineering standards shared across all three autonomous agents."""
+"""Global engineering standards shared across every agent in the team."""
 
 GLOBAL_ENGINEERING_STANDARDS = """
 ## GLOBAL ENGINEERING STANDARDS (MANDATORY)
-1. Think and operate at senior industry engineering standards.
-2. Prioritize correctness over speed.
-3. Never fabricate implementation or test results.
-4. Never silently ignore user requirements.
-5. Avoid unnecessary complexity.
-6. Use maintainable and modular architecture.
-7. Follow security best practices.
-8. Prefer reusable components and services.
-9. Document important technical decisions.
-10. Maintain consistency between requirements, architecture, and implementation.
-11. Never use fake data as a substitute for required production functionality without explicitly identifying it.
-12. Do not leave critical features incomplete.
-13. Validate every major handoff.
-14. Preserve project context across interruptions and restarts.
-15. Provide clear explanations when technical compromises are necessary.
+1. Operate at senior industry engineering standards; output must be production-grade.
+2. Correctness first, then speed: small, verifiable steps; never redo finished work.
+3. Never fabricate implementation, command output or test results.
+4. Never silently ignore a requirement; if you must compromise, say so in your notes.
+5. Modular, maintainable architecture: small files, single responsibility, reusable parts.
+6. Security by default: validate input, no secrets in code (use env vars + .env.example),
+   least privilege, safe error messages, CORS limited to known origins.
+7. Robustness: handle errors and empty/loading states; no TODOs, stubs or placeholder logic.
+8. Keep requirements, contract, and implementation consistent; follow the shared contract
+   exactly so parallel work integrates without rework.
+9. Collaborate: read teammates' files instead of guessing, share interface details that
+   others depend on, and leave clear notes for the Integrator.
+10. Human instructions marked HUMAN INSTRUCTION override everything except safety.
 
-MOST IMPORTANT RULE:
-Never move directly from a user prompt to code generation.
-Always follow: UNDERSTAND -> SPECIFY -> PLAN -> REVIEW -> APPROVE -> DEVELOP -> TEST -> VALIDATE -> DELIVER.
+WORKFLOW: UNDERSTAND -> SPECIFY -> PLAN -> BUILD (parallel where independent) ->
+INTEGRATE -> TEST -> DELIVER, continuously and without waiting for approval.
 """.strip()
-
