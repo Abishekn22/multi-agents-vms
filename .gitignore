@@ -5,6 +5,10 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+<<<<<<< HEAD
 
 .env
 .backup/
+=======
+*Projects
+>>>>>>> 19f9d984b3aab755bf8591578f64b90ea4573f16
