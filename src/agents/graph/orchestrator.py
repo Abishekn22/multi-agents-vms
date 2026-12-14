@@ -79,8 +79,37 @@ ALLOWED_TRANSITIONS: dict[WorkflowPhase, set[WorkflowPhase]] = {
     WorkflowPhase.PROJECT_STORAGE: {WorkflowPhase.FINAL_DELIVERY_REPORT},
     WorkflowPhase.FINAL_DELIVERY_REPORT: {WorkflowPhase.COMPLETED},
     WorkflowPhase.COMPLETED: set(),
-    WorkflowPhase.FAILED: set(),
+    WorkflowPhase.FAILED: {
+        WorkflowPhase.AGENT_01_REQUIREMENTS,
+        WorkflowPhase.AGENT_01_CLARIFICATION,
+        WorkflowPhase.AGENT_02_PLANNING,
+        WorkflowPhase.AGENT_02_REVISES_PLAN,
+        WorkflowPhase.USER_APPROVAL_GATE,
+        WorkflowPhase.AGENT_03_DEVELOPMENT,
+        WorkflowPhase.FINAL_VALIDATION,
+    },
 }
+
+
+def _infer_resume_phase(context: ProjectContext) -> WorkflowPhase:
+    """Infer the active workflow phase to recover into when resuming a FAILED run."""
+    for entry in reversed(context.execution_history):
+        event = str(entry.get("event", ""))
+        if event.startswith("transition:") and event.endswith("->FAILED"):
+            source_name = event[len("transition:") : -len("->FAILED")]
+            try:
+                candidate = WorkflowPhase(source_name)
+                if candidate != WorkflowPhase.FAILED:
+                    return candidate
+            except ValueError:
+                pass
+    if context.blueprint_approved and context.development_blueprint.strip():
+        return WorkflowPhase.AGENT_03_DEVELOPMENT
+    if context.development_blueprint.strip():
+        return WorkflowPhase.USER_APPROVAL_GATE
+    if context.requirements_spec.strip():
+        return WorkflowPhase.AGENT_02_PLANNING
+    return WorkflowPhase.AGENT_01_REQUIREMENTS
 
 
 def validate_transition(current: WorkflowPhase, target: WorkflowPhase) -> None:
@@ -278,6 +307,70 @@ class MultiAgentOrchestrator:
         self.out.flush()
         return "".join(chunks)
 
+    def _stream_agent_03_response(
+        self, system_prompt: str, messages: list[dict[str, str]], step: int
+    ) -> str:
+        """Stream an Agent 03 JSON action silently to prevent non-streaming timeouts."""
+        full_messages = [{"role": "system", "content": system_prompt}, *messages]
+        chunks: list[str] = []
+        self.out.write(f"[Agent 03 #{step}] Generating...")
+        self.out.flush()
+        try:
+            for idx, chunk in enumerate(
+                self.client.chat_stream(
+                    self.model, full_messages, options=self.options
+                ),
+                start=1,
+            ):
+                chunks.append(chunk)
+                if idx % 25 == 0:
+                    self.out.write(".")
+                    self.out.flush()
+        except Exception:
+            self.out.write("\n")
+            self.out.flush()
+            raise
+        self.out.write("\n")
+        self.out.flush()
+        return "".join(chunks)
+
+    def _fail_run(
+        self, tracker: ExecutionTracker, agent: str, reason: str
+    ) -> None:
+        """Record a blocker, mark the run FAILED, and print a resume command."""
+        ctx = tracker.context
+        tracker.record_blocker(reason)
+        self._transition(tracker, WorkflowPhase.FAILED, agent=agent, reason=reason)
+        self.out.write(
+            f"\n[Orchestrator] Run {ctx.run_id} failed ({reason}). Resume later with:\n"
+            f"  python main.py --resume {ctx.run_id}\n"
+        )
+        self.out.flush()
+
+    def _call_with_timeout_retry(
+        self,
+        tracker: ExecutionTracker,
+        agent_name: str,
+        fn: Callable[[], str],
+    ) -> str:
+        """Retry once if Ollama times out (e.g., during initial model cold-load)."""
+        try:
+            return fn()
+        except OllamaError as exc:
+            if isinstance(exc, OllamaRepetitionError) or "timed out" not in str(exc).lower():
+                raise
+            self.out.write(
+                f"\n[Orchestrator] {agent_name} request timed out; retrying once...\n"
+            )
+            self.out.flush()
+            tracker.record_event(
+                agent=agent_name,
+                event="ollama_timeout_retry",
+                status="warning",
+                details=str(exc),
+            )
+            return fn()
+
     def _generate_with_loop_guard(
         self,
         tracker: ExecutionTracker,
@@ -288,8 +381,12 @@ class MultiAgentOrchestrator:
     ) -> str:
         """Stream an agent response while breaking repetition loops and enforcing no-code."""
         try:
-            response = self._stream_agent_response(
-                system_prompt, [{"role": "user", "content": base_prompt}]
+            response = self._call_with_timeout_retry(
+                tracker,
+                agent_name,
+                lambda: self._stream_agent_response(
+                    system_prompt, [{"role": "user", "content": base_prompt}]
+                ),
             )
         except OllamaRepetitionError as exc:
             self.out.write(
@@ -438,9 +535,23 @@ class MultiAgentOrchestrator:
         context = self.store.load(run_id)
         if self.model:
             context.model = self.model
-        self.out.write(
-            f"\n[Orchestrator] Resuming run {context.run_id} at phase {context.phase.value}\n"
-        )
+        if context.phase == WorkflowPhase.FAILED:
+            target_phase = _infer_resume_phase(context)
+            tracker = ExecutionTracker(context, self.store)
+            self._transition(
+                tracker,
+                target_phase,
+                agent="orchestrator",
+                reason="Resuming previously failed run",
+            )
+            self.out.write(
+                f"\n[Orchestrator] Recovered failed run {context.run_id} -> "
+                f"phase {context.phase.value}\n"
+            )
+        else:
+            self.out.write(
+                f"\n[Orchestrator] Resuming run {context.run_id} at phase {context.phase.value}\n"
+            )
         self.out.flush()
         return self.execute(context)
 
@@ -544,8 +655,7 @@ class MultiAgentOrchestrator:
                     allow_diagrams=False,
                 )
             except OllamaError as exc:
-                tracker.record_blocker(str(exc))
-                self._transition(tracker, WorkflowPhase.FAILED, agent="agent_01", reason=str(exc))
+                self._fail_run(tracker, agent="agent_01", reason=str(exc))
                 raise
 
             if response.lstrip().startswith("[CLARIFICATION_NEEDED]") and round_idx < 2:
@@ -616,8 +726,7 @@ class MultiAgentOrchestrator:
                 allow_diagrams=True,
             )
         except OllamaError as exc:
-            tracker.record_blocker(str(exc))
-            self._transition(tracker, WorkflowPhase.FAILED, agent="agent_02", reason=str(exc))
+            self._fail_run(tracker, agent="agent_02", reason=str(exc))
             raise
 
         ctx.development_blueprint = blueprint.strip()
@@ -743,10 +852,12 @@ class MultiAgentOrchestrator:
                 else [ctx.agent_03_messages[0], *ctx.agent_03_messages[-12:]]
             )
             try:
-                raw_reply = self.client.chat(
-                    self.model,
-                    [{"role": "system", "content": AGENT_03_PROMPT}, *window_messages],
-                    options=self.options,
+                raw_reply = self._call_with_timeout_retry(
+                    tracker,
+                    "agent_03",
+                    lambda: self._stream_agent_03_response(
+                        AGENT_03_PROMPT, window_messages, step=step
+                    ),
                 )
             except OllamaRepetitionError as exc:
                 raw_reply = truncate_repetition_tail(exc.partial_text)
@@ -757,8 +868,7 @@ class MultiAgentOrchestrator:
                     details=str(exc),
                 )
             except OllamaError as exc:
-                tracker.record_blocker(str(exc))
-                self._transition(tracker, WorkflowPhase.FAILED, agent="agent_03", reason=str(exc))
+                self._fail_run(tracker, agent="agent_03", reason=str(exc))
                 raise
 
             ctx.agent_03_messages.append({"role": "assistant", "content": raw_reply})
@@ -770,8 +880,7 @@ class MultiAgentOrchestrator:
                 consecutive_parse_errors += 1
                 if consecutive_parse_errors >= 3:
                     msg = f"Agent 03 failed to produce valid JSON action: {exc}"
-                    tracker.record_blocker(msg)
-                    self._transition(tracker, WorkflowPhase.FAILED, agent="agent_03", reason=msg)
+                    self._fail_run(tracker, agent="agent_03", reason=msg)
                     raise RuntimeError(msg) from exc
                 ctx.agent_03_messages.append(
                     {
@@ -801,8 +910,7 @@ class MultiAgentOrchestrator:
                 blocker = (
                     f"Agent 03 stuck repeating identical '{action}' action ({target_key})."
                 )
-                tracker.record_blocker(blocker)
-                self._transition(tracker, WorkflowPhase.FAILED, agent="agent_03", reason=blocker)
+                self._fail_run(tracker, agent="agent_03", reason=blocker)
                 raise RuntimeError(blocker)
 
             if repeat_action_count >= 3 and action != "complete":
@@ -871,8 +979,7 @@ class MultiAgentOrchestrator:
             self.store.save(ctx)
 
         blocker = f"Agent 03 exceeded max_build_steps ({self.max_build_steps}) without completing."
-        tracker.record_blocker(blocker)
-        self._transition(tracker, WorkflowPhase.FAILED, agent="agent_03", reason=blocker)
+        self._fail_run(tracker, agent="agent_03", reason=blocker)
         raise RuntimeError(blocker)
 
     def _execute_agent_03_action(

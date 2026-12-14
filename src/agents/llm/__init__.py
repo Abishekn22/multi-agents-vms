@@ -2,18 +2,22 @@
 
 from src.agents.llm.ollama_client import (
     DEFAULT_OLLAMA_OPTIONS,
+    DEFAULT_OLLAMA_TIMEOUT,
     OllamaClient,
     OllamaError,
     OllamaRepetitionError,
     RepetitionGuard,
+    resolve_timeout,
     truncate_repetition_tail,
 )
 
 __all__ = [
     "DEFAULT_OLLAMA_OPTIONS",
+    "DEFAULT_OLLAMA_TIMEOUT",
     "OllamaClient",
     "OllamaError",
     "OllamaRepetitionError",
     "RepetitionGuard",
+    "resolve_timeout",
     "truncate_repetition_tail",
 ]

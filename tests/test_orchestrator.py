@@ -19,7 +19,7 @@ from src.agents.graph.orchestrator import (
     validate_handoff,
     validate_transition,
 )
-from src.agents.llm.ollama_client import OllamaRepetitionError
+from src.agents.llm.ollama_client import OllamaError, OllamaRepetitionError
 from src.agents.observability.tracker import ProjectContext, RunStore, WorkflowPhase
 from src.agents.tools.workspace import (
     ProjectWorkspace,
@@ -109,58 +109,66 @@ class TestOrchestratorWorkflowAndPersistence(unittest.TestCase):
             # 2) Agent 01 produces final spec
             # 3) Agent 02 produces initial blueprint
             # 4) Agent 02 revises blueprint
+            # 5-9) Agent 03 JSON tool turns (streamed)
             mock_client.chat_stream.side_effect = [
                 iter(["[CLARIFICATION_NEEDED]\n1. Single-user or multi-tenant?"]),
                 iter(["# Requirements Specification\nBuild Task_Tracker CLI app."]),
                 iter(["# Development Blueprint\nApplication Name: Task_Tracker\nInitial plan."]),
                 iter(["# Development Blueprint\nApplication Name: Task_Tracker\nRevised with pytest."]),
-            ]
-            # Agent 03 JSON tool turns:
-            mock_client.chat.side_effect = [
-                json.dumps(
-                    {
-                        "action": "write_file",
-                        "path": "backend/app.py",
-                        "content": "def add(a, b):\n    return a + b\n",
-                        "summary": "Create backend app",
-                    }
-                ),
-                json.dumps(
-                    {
-                        "action": "write_file",
-                        "path": "tests/test_app.py",
-                        "content": "from backend.app import add\nassert add(2, 3) == 5\n",
-                        "summary": "Create unit test",
-                    }
-                ),
-                json.dumps(
-                    {
-                        "action": "write_file",
-                        "path": "README.md",
-                        "content": "# Task_Tracker\n",
-                        "summary": "Create README",
-                    }
-                ),
-                json.dumps(
-                    {
-                        "action": "run_command",
-                        "command": "python -m tests.test_app",
-                        "summary": "Verify backend test",
-                    }
-                ),
-                json.dumps(
-                    {
-                        "action": "complete",
-                        "report": {
-                            "application_name": "Task_Tracker",
-                            "technology_stack": ["Python"],
-                            "implemented_modules": ["backend/app.py", "tests/test_app.py"],
-                            "completed_features": ["Addition helper and test"],
-                            "test_execution_results": "exit_code=0",
-                            "run_instructions": ["python -m tests.test_app"],
-                        },
-                    }
-                ),
+                iter([
+                    json.dumps(
+                        {
+                            "action": "write_file",
+                            "path": "backend/app.py",
+                            "content": "def add(a, b):\n    return a + b\n",
+                            "summary": "Create backend app",
+                        }
+                    )
+                ]),
+                iter([
+                    json.dumps(
+                        {
+                            "action": "write_file",
+                            "path": "tests/test_app.py",
+                            "content": "from backend.app import add\nassert add(2, 3) == 5\n",
+                            "summary": "Create unit test",
+                        }
+                    )
+                ]),
+                iter([
+                    json.dumps(
+                        {
+                            "action": "write_file",
+                            "path": "README.md",
+                            "content": "# Task_Tracker\n",
+                            "summary": "Create README",
+                        }
+                    )
+                ]),
+                iter([
+                    json.dumps(
+                        {
+                            "action": "run_command",
+                            "command": "python -m tests.test_app",
+                            "summary": "Verify backend test",
+                        }
+                    )
+                ]),
+                iter([
+                    json.dumps(
+                        {
+                            "action": "complete",
+                            "report": {
+                                "application_name": "Task_Tracker",
+                                "technology_stack": ["Python"],
+                                "implemented_modules": ["backend/app.py", "tests/test_app.py"],
+                                "completed_features": ["Addition helper and test"],
+                                "test_execution_results": "exit_code=0",
+                                "run_instructions": ["python -m tests.test_app"],
+                            },
+                        }
+                    )
+                ]),
             ]
 
             # Phase 1 run inputs:
@@ -289,22 +297,24 @@ class TestOrchestratorWorkflowAndPersistence(unittest.TestCase):
             mock_client.chat_stream.side_effect = [
                 iter([long_spec]),
                 iter([long_blueprint]),
-            ]
-            mock_client.chat.side_effect = [
-                json.dumps(
-                    {
-                        "action": "write_file",
-                        "path": "README.md",
-                        "content": "# CalcPro\n",
-                        "summary": "Write README",
-                    }
-                ),
-                json.dumps(
-                    {
-                        "action": "complete",
-                        "report": {"application_name": "CalcPro"},
-                    }
-                ),
+                iter([
+                    json.dumps(
+                        {
+                            "action": "write_file",
+                            "path": "README.md",
+                            "content": "# CalcPro\n",
+                            "summary": "Write README",
+                        }
+                    )
+                ]),
+                iter([
+                    json.dumps(
+                        {
+                            "action": "complete",
+                            "report": {"application_name": "CalcPro"},
+                        }
+                    )
+                ]),
             ]
             inputs = iter(["", "approve"])
             out = io.StringIO()
@@ -318,8 +328,9 @@ class TestOrchestratorWorkflowAndPersistence(unittest.TestCase):
             )
             ctx = orch.run_new("Create a calculator website")
             self.assertEqual(ctx.phase, WorkflowPhase.COMPLETED)
-            # Only 2 chat_stream calls (no slow full regeneration of Agent 02)
-            self.assertEqual(mock_client.chat_stream.call_count, 2)
+            # 2 calls for Agent 01/02 (no slow regeneration) + 2 streamed calls for Agent 03
+            self.assertEqual(mock_client.chat_stream.call_count, 4)
+            mock_client.chat.assert_not_called()
             self.assertNotIn("def stray_example", ctx.development_blueprint)
             self.assertIn("Removed prohibited code snippet from agent_02 output", out.getvalue())
 
@@ -344,26 +355,28 @@ class TestOrchestratorWorkflowAndPersistence(unittest.TestCase):
                 iter(["# Requirements Specification\nClean spec."]),
                 agent_02_loop(),
                 iter(["# Development Blueprint\nApplication Name: LoopFreeApp\nConcise 3-level tree."]),
-            ]
-            # Agent 03 repeats list_files 3 times, gets steered, then completes.
-            mock_client.chat.side_effect = [
-                json.dumps({"action": "list_files"}),
-                json.dumps({"action": "list_files"}),
-                json.dumps({"action": "list_files"}),
-                json.dumps(
-                    {
-                        "action": "write_file",
-                        "path": "README.md",
-                        "content": "# LoopFreeApp\n",
-                        "summary": "Write README",
-                    }
-                ),
-                json.dumps(
-                    {
-                        "action": "complete",
-                        "report": {"application_name": "LoopFreeApp"},
-                    }
-                ),
+                # Agent 03 repeats list_files 3 times, gets steered, then completes.
+                iter([json.dumps({"action": "list_files"})]),
+                iter([json.dumps({"action": "list_files"})]),
+                iter([json.dumps({"action": "list_files"})]),
+                iter([
+                    json.dumps(
+                        {
+                            "action": "write_file",
+                            "path": "README.md",
+                            "content": "# LoopFreeApp\n",
+                            "summary": "Write README",
+                        }
+                    )
+                ]),
+                iter([
+                    json.dumps(
+                        {
+                            "action": "complete",
+                            "report": {"application_name": "LoopFreeApp"},
+                        }
+                    )
+                ]),
             ]
 
             inputs = iter(["", "approve"])
@@ -384,6 +397,81 @@ class TestOrchestratorWorkflowAndPersistence(unittest.TestCase):
             events = [e["event"] for e in ctx.execution_history]
             self.assertIn("repetition_loop_retry", events)
             self.assertIn("repeated_action_blocked", events)
+
+    def test_agent_03_retries_timeout_and_resumes_from_failed_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            runs_dir = tmp_path / "runs"
+            projects_root = tmp_path / "Projects"
+
+            def timeout_stream():
+                raise OllamaError("Request to Ollama at http://localhost:11434 timed out after 600s.")
+                yield ""  # pragma: no cover
+
+            mock_client = MagicMock()
+            # Agent 01 & 02 succeed; Agent 03 times out twice (initial + retry) -> FAILED
+            mock_client.chat_stream.side_effect = [
+                iter(["# Requirements Specification\nBasic calc."]),
+                iter(["# Development Blueprint\nApplication Name: SimpleCalc\nStatic HTML/JS app."]),
+                timeout_stream(),
+                timeout_stream(),
+            ]
+
+            inputs = iter(["", "approve"])
+            out = io.StringIO()
+            orch = MultiAgentOrchestrator(
+                client=mock_client,
+                model="qwen3-coder:30b",
+                runs_dir=runs_dir,
+                projects_root=projects_root,
+                input_fn=lambda _: next(inputs),
+                out=out,
+            )
+            with self.assertRaises(OllamaError):
+                orch.run_new("create a basic calculator website")
+
+            saved_runs = RunStore(runs_dir=runs_dir).list_runs()
+            self.assertEqual(len(saved_runs), 1)
+            run_id = saved_runs[0]["run_id"]
+            self.assertEqual(saved_runs[0]["phase"], WorkflowPhase.FAILED.value)
+            self.assertIn("retrying once", out.getvalue())
+            self.assertIn(f"python main.py --resume {run_id}", out.getvalue())
+
+            # Now resume the FAILED run: first attempt times out once, retry succeeds, then completes.
+            mock_client2 = MagicMock()
+            mock_client2.chat_stream.side_effect = [
+                timeout_stream(),
+                iter([
+                    json.dumps(
+                        {
+                            "action": "write_file",
+                            "path": "README.md",
+                            "content": "# SimpleCalc\n",
+                            "summary": "Write README",
+                        }
+                    )
+                ]),
+                iter([
+                    json.dumps(
+                        {
+                            "action": "complete",
+                            "report": {"application_name": "SimpleCalc"},
+                        }
+                    )
+                ]),
+            ]
+            out2 = io.StringIO()
+            orch2 = MultiAgentOrchestrator(
+                client=mock_client2,
+                model="qwen3-coder:30b",
+                runs_dir=runs_dir,
+                projects_root=projects_root,
+                out=out2,
+            )
+            resumed_ctx = orch2.resume(run_id)
+            self.assertEqual(resumed_ctx.phase, WorkflowPhase.COMPLETED)
+            self.assertTrue((projects_root / "SimpleCalc" / "README.md").is_file())
+            self.assertIn("Recovered failed run", out2.getvalue())
 
 
 if __name__ == "__main__":

@@ -355,6 +355,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Ollama server URL (default: OLLAMA_HOST or http://localhost:11434).",
     )
     parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help=(
+            "Ollama HTTP request/chunk timeout in seconds "
+            "(default: OLLAMA_TIMEOUT or 600; 0 disables timeout)."
+        ),
+    )
+    parser.add_argument(
         "--temperature",
         type=float,
         default=None,
@@ -402,7 +411,11 @@ def main(argv: list[str] | None = None) -> int:
                 )
         return 0
 
-    client = OllamaClient(host=args.host)
+    try:
+        client = OllamaClient(host=args.host, timeout=args.timeout)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
     if args.list_models:
         try:

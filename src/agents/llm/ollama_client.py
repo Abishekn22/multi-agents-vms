@@ -12,11 +12,14 @@ from typing import Any, Iterator
 
 
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
+DEFAULT_OLLAMA_TIMEOUT = 600.0
 DEFAULT_OLLAMA_OPTIONS: dict[str, Any] = {
     "repeat_penalty": 1.15,
     "repeat_last_n": 128,
     "num_predict": 4096,
 }
+
+_UNSET: Any = object()
 
 _TREE_PREFIX_RE = re.compile(r"^[\s│├└─|+`*>-]+")
 _PUNCT_ONLY_RE = re.compile(r"^[\s`*_=\-|+~#.,:;()\[\]{}]+$")
@@ -40,6 +43,23 @@ def normalize_host(host: str | None = None) -> str:
     if not raw.startswith(("http://", "https://")):
         raw = f"http://{raw}"
     return raw.rstrip("/")
+
+
+def resolve_timeout(timeout: float | None = None) -> float | None:
+    """Resolve the socket timeout in seconds (<= 0 disables the timeout)."""
+    if timeout is None:
+        raw_env = os.environ.get("OLLAMA_TIMEOUT", "").strip()
+        if not raw_env:
+            return DEFAULT_OLLAMA_TIMEOUT
+        try:
+            timeout = float(raw_env)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid OLLAMA_TIMEOUT value {raw_env!r}; expected a number of seconds."
+            ) from exc
+    if timeout <= 0:
+        return None
+    return float(timeout)
 
 
 def _normalize_line_for_loop_check(line: str) -> str:
@@ -138,15 +158,31 @@ def truncate_repetition_tail(text: str) -> str:
 class OllamaClient:
     """Client for Ollama's local REST API (/api/tags and /api/chat)."""
 
-    def __init__(self, host: str | None = None, timeout: float = 300.0) -> None:
+    def __init__(
+        self, host: str | None = None, timeout: float | None = None
+    ) -> None:
         self.base_url = normalize_host(host)
-        self.timeout = timeout
+        self.timeout = resolve_timeout(timeout)
+
+    def _timeout_message(self, timeout: float | None) -> str:
+        suffix = f" after {timeout:g}s" if timeout is not None else ""
+        return (
+            f"Request to Ollama at {self.base_url} timed out{suffix}. "
+            "Increase timeout with `--timeout` or `OLLAMA_TIMEOUT` (use `0` to disable)."
+        )
+
+    def _effective_timeout(self, timeout: float | None) -> float | None:
+        if timeout is _UNSET:
+            return self.timeout
+        if timeout is None or timeout <= 0:
+            return None
+        return float(timeout)
 
     def _open(
         self,
         path: str,
         payload: dict[str, Any] | None = None,
-        timeout: float | None = None,
+        timeout: float | None = _UNSET,
     ) -> Any:
         url = f"{self.base_url}{path}"
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -157,19 +193,20 @@ class OllamaClient:
             headers=headers,
             method="POST" if data is not None else "GET",
         )
+        effective_timeout = self._effective_timeout(timeout)
         try:
-            return urllib.request.urlopen(request, timeout=timeout or self.timeout)
+            return urllib.request.urlopen(request, timeout=effective_timeout)
         except urllib.error.HTTPError as exc:
             detail = self._extract_error_detail(exc)
             raise OllamaError(f"Ollama API error ({exc.code}): {detail}") from exc
+        except TimeoutError as exc:
+            raise OllamaError(self._timeout_message(effective_timeout)) from exc
         except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise OllamaError(self._timeout_message(effective_timeout)) from exc
             raise OllamaError(
                 f"Could not connect to Ollama at {self.base_url}: {exc.reason}. "
                 "Make sure Ollama is running (e.g., `ollama serve`)."
-            ) from exc
-        except TimeoutError as exc:
-            raise OllamaError(
-                f"Request to Ollama at {self.base_url} timed out."
             ) from exc
 
     @staticmethod
@@ -226,33 +263,42 @@ class OllamaClient:
         """Stream assistant response text chunks from /api/chat with loop protection."""
         payload = self._build_chat_payload(model, messages, stream=True, options=options)
         guard = RepetitionGuard() if detect_repetition else None
-        with self._open("/api/chat", payload=payload) as response:
-            for raw_line in response:
-                line = raw_line.decode("utf-8").strip()
-                if not line:
-                    continue
-                try:
-                    chunk = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise OllamaError(
-                        f"Invalid JSON chunk from Ollama /api/chat: {line}"
-                    ) from exc
-                if "error" in chunk:
-                    raise OllamaError(f"Ollama error: {chunk['error']}")
-                message = chunk.get("message")
-                if isinstance(message, dict):
-                    content = message.get("content", "")
-                    if content:
-                        text = str(content)
-                        if guard is not None:
-                            loop_reason = guard.feed(text)
-                            if loop_reason:
-                                raise OllamaRepetitionError(
-                                    loop_reason, partial_text=guard.partial_text()
-                                )
-                        yield text
-                if chunk.get("done"):
-                    break
+        try:
+            with self._open("/api/chat", payload=payload) as response:
+                for raw_line in response:
+                    line = raw_line.decode("utf-8").strip()
+                    if not line:
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        raise OllamaError(
+                            f"Invalid JSON chunk from Ollama /api/chat: {line}"
+                        ) from exc
+                    if "error" in chunk:
+                        raise OllamaError(f"Ollama error: {chunk['error']}")
+                    message = chunk.get("message")
+                    if isinstance(message, dict):
+                        content = message.get("content", "")
+                        if content:
+                            text = str(content)
+                            if guard is not None:
+                                loop_reason = guard.feed(text)
+                                if loop_reason:
+                                    raise OllamaRepetitionError(
+                                        loop_reason, partial_text=guard.partial_text()
+                                    )
+                            yield text
+                    if chunk.get("done"):
+                        break
+        except TimeoutError as exc:
+            raise OllamaError(self._timeout_message(self.timeout)) from exc
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise OllamaError(self._timeout_message(self.timeout)) from exc
+            raise OllamaError(
+                f"Lost connection to Ollama at {self.base_url}: {exc.reason}."
+            ) from exc
 
     def chat(
         self,
@@ -263,8 +309,17 @@ class OllamaClient:
     ) -> str:
         """Send a non-streaming /api/chat request and return the full reply."""
         payload = self._build_chat_payload(model, messages, stream=False, options=options)
-        with self._open("/api/chat", payload=payload) as response:
-            raw = response.read().decode("utf-8")
+        try:
+            with self._open("/api/chat", payload=payload) as response:
+                raw = response.read().decode("utf-8")
+        except TimeoutError as exc:
+            raise OllamaError(self._timeout_message(self.timeout)) from exc
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise OllamaError(self._timeout_message(self.timeout)) from exc
+            raise OllamaError(
+                f"Lost connection to Ollama at {self.base_url}: {exc.reason}."
+            ) from exc
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:

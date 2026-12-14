@@ -19,11 +19,13 @@ from src.agents.chat import (
 )
 from src.agents.llm.ollama_client import (
     DEFAULT_OLLAMA_OPTIONS,
+    DEFAULT_OLLAMA_TIMEOUT,
     OllamaClient,
     OllamaError,
     OllamaRepetitionError,
     RepetitionGuard,
     normalize_host,
+    resolve_timeout,
 )
 from src.agents.prompts.system import (
     DEFAULT_PROMPT_NAME,
@@ -138,6 +140,31 @@ class TestOllamaClient(unittest.TestCase):
             with self.assertRaises(OllamaError) as ctx:
                 client.list_models()
         self.assertIn("Could not connect to Ollama", str(ctx.exception))
+
+    def test_resolve_timeout_and_timeout_errors(self) -> None:
+        with patch.dict("os.environ", {}, clear=False):
+            self.assertEqual(resolve_timeout(), DEFAULT_OLLAMA_TIMEOUT)
+        with patch.dict("os.environ", {"OLLAMA_TIMEOUT": "900"}):
+            self.assertEqual(resolve_timeout(), 900.0)
+        with patch.dict("os.environ", {"OLLAMA_TIMEOUT": "0"}):
+            self.assertIsNone(resolve_timeout())
+        self.assertIsNone(resolve_timeout(0))
+
+        client = OllamaClient(timeout=120.0)
+        with patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+            with self.assertRaises(OllamaError) as ctx:
+                client.chat("llama3.2", [{"role": "user", "content": "Hi"}])
+        self.assertIn("timed out", str(ctx.exception))
+
+        class TimeoutMidStreamResponse(FakeHTTPResponse):
+            def __iter__(self):
+                yield json.dumps({"message": {"role": "assistant", "content": "Hi"}, "done": False}).encode("utf-8") + b"\n"
+                raise TimeoutError("read timed out")
+
+        with patch("urllib.request.urlopen", return_value=TimeoutMidStreamResponse("")):
+            with self.assertRaises(OllamaError) as ctx2:
+                list(client.chat_stream("llama3.2", [{"role": "user", "content": "Hi"}]))
+        self.assertIn("timed out", str(ctx2.exception))
 
 
 class TestSystemPromptResolution(unittest.TestCase):
@@ -315,6 +342,31 @@ class TestChatSessionAndCLI(unittest.TestCase):
     def test_main_list_prompts_and_runs(self) -> None:
         self.assertEqual(main(["--list-prompts"]), 0)
         self.assertEqual(main(["--list-runs"]), 0)
+
+    def test_main_passes_timeout_flag(self) -> None:
+        body = json.dumps({"message": {"role": "assistant", "content": "Ok"}})
+        seen_timeouts = []
+
+        def fake_urlopen(req, timeout=None):
+            seen_timeouts.append(timeout)
+            return FakeHTTPResponse(body)
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            code = main(
+                [
+                    "--mode",
+                    "chat",
+                    "--model",
+                    "llama3.2",
+                    "--prompt",
+                    "Ping",
+                    "--no-stream",
+                    "--timeout",
+                    "0",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(seen_timeouts, [None])
 
 
 if __name__ == "__main__":
